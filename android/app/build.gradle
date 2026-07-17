@@ -1,0 +1,22 @@
+plugins {
+    id "com.android.application"
+}
+
+def notebookUrl = System.getenv("CODEX_MOBILELINK_NOTEBOOK_URL") ?: "https://your-domain.example/"
+def desktopUrl = System.getenv("CODEX_MOBILELINK_DESKTOP_URL") ?: notebookUrl
+
+android {
+    namespace "top.xionglang.codexassistant"
+    compileSdk 35
+
+    defaultConfig {
+        applicationId "top.xionglang.codexassistant"
+        minSdk 26
+        targetSdk 35
+        versionCode 60
+        versionName "1.1.60"
+        resValue "string", "codex_url", notebookUrl
+        resValue "string", "codex_url_notebook", notebookUrl
+        resValue "string", "codex_url_desktop", desktopUrl
+    }
+}

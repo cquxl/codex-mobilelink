@@ -1,0 +1,18 @@
+{
+  "name": "codex-mobilelink",
+  "version": "1.1.60",
+  "private": true,
+  "description": "Self-hosted mobile companion and Android WebView app for the Codex desktop experience.",
+  "license": "SEE LICENSE IN LICENSE",
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "start": "powershell -ExecutionPolicy Bypass -File ./scripts/start-windows.ps1",
+    "check": "node --check server.js && node --check .runtime/decoded-server.js"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/cquxl/codex-mobilelink.git"
+  }
+}
