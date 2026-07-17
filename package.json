@@ -1,6 +1,6 @@
 {
   "name": "codex-mobilelink",
-  "version": "1.1.60",
+  "version": "1.1.61",
   "private": true,
   "description": "Self-hosted mobile companion and Android WebView app for the Codex desktop experience.",
   "license": "SEE LICENSE IN LICENSE",

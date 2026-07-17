@@ -1,6 +1,6 @@
 # Android app
 
-The Android project is a lightweight WebView companion. It does not embed a personal token.
+The Android project is a lightweight WebView companion. The default build uses only the placeholder URL and does not embed a personal token.
 
 ## Configure and build
 
