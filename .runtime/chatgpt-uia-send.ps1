@@ -47,10 +47,10 @@ function Get-AllElements($root) {
   )
 }
 
-function Test-CurrentTitle($root, [string]$title) {
+function Test-CurrentTitle($root, [string]$title, $all = $null) {
   $wanted = Normalize-Text $title
   if (-not $wanted) { return $true }
-  $all = Get-AllElements $root
+  if ($null -eq $all) { $all = Get-AllElements $root }
   for ($i = 0; $i -lt $all.Count; $i++) {
     try {
       $element = $all.Item($i)
@@ -63,8 +63,8 @@ function Test-CurrentTitle($root, [string]$title) {
   return $false
 }
 
-function Find-Composer($root) {
-  $all = Get-AllElements $root
+function Find-Composer($root, $all = $null) {
+  if ($null -eq $all) { $all = Get-AllElements $root }
   $candidates = @()
   for ($i = 0; $i -lt $all.Count; $i++) {
     try {
@@ -79,12 +79,12 @@ function Find-Composer($root) {
   return $candidates | Sort-Object Score -Descending | Select-Object -First 1
 }
 
-function Count-VisibleKey($root, [string]$key) {
+function Count-VisibleKey($root, [string]$key, $all = $null) {
   $needle = Normalize-Text $key
   if (-not $needle) { return 0 }
   if ($needle.Length -gt 72) { $needle = $needle.Substring(0, 72) }
   $count = 0
-  $all = Get-AllElements $root
+  if ($null -eq $all) { $all = Get-AllElements $root }
   for ($i = 0; $i -lt $all.Count; $i++) {
     try {
       $element = $all.Item($i)
@@ -95,6 +95,27 @@ function Count-VisibleKey($root, [string]$key) {
     } catch {}
   }
   return $count
+}
+
+function Get-VisibleAssistantTexts($root, $composerRect, $all = $null) {
+  if ($null -eq $all) { $all = Get-AllElements $root }
+  $windowRect = $root.Current.BoundingRectangle
+  $assistantLaneRight = $windowRect.X + ($windowRect.Width * 0.58)
+  $rows = @()
+  for ($i = 0; $i -lt $all.Count; $i++) {
+    try {
+      $element = $all.Item($i)
+      if ($element.Current.ControlType -ne [Windows.Automation.ControlType]::Text) { continue }
+      $rect = $element.Current.BoundingRectangle
+      $name = Normalize-Text ([string]$element.Current.Name)
+      if (-not $name -or $rect.Width -le 0 -or $rect.Height -le 0) { continue }
+      if ($rect.X -lt ($windowRect.X + 260) -or $rect.X -ge $assistantLaneRight) { continue }
+      if ($rect.Y -lt ($windowRect.Y + 105) -or $rect.Y -ge ($composerRect.Y - 8)) { continue }
+      if ($name -match '^\s*(?:\S+\s*)?\d{1,2}:\d{2}\s*$') { continue }
+      $rows += [pscustomobject]@{ Text = $name; X = $rect.X; Y = $rect.Y }
+    } catch {}
+  }
+  return @($rows | Sort-Object Y,X | Select-Object -Last 24 | ForEach-Object { $_.Text })
 }
 
 function Set-ClipboardTextWithRetry([string]$text) {
@@ -122,10 +143,12 @@ $key = if ((Normalize-Text $text)) { $text } elseif ($attachmentPaths.Count) { [
 if (-not (Normalize-Text $key)) { throw 'Nothing to send' }
 
 $window = Get-CodexWindow
-if (-not (Test-CurrentTitle $window.Root $title)) { throw "Desktop task title mismatch: $title" }
-$composer = Find-Composer $window.Root
+$initialElements = Get-AllElements $window.Root
+if (-not (Test-CurrentTitle $window.Root $title $initialElements)) { throw "Desktop task title mismatch: $title" }
+$composer = Find-Composer $window.Root $initialElements
 if (-not $composer) { throw 'Codex composer not found' }
-$beforeCount = Count-VisibleKey $window.Root $key
+$beforeCount = Count-VisibleKey $window.Root $key $initialElements
+$baselineAssistantTexts = @(Get-VisibleAssistantTexts $window.Root $composer.Rect $initialElements)
 
 $targetProcessId = [uint32]0
 $targetThreadId = [CodexMobileLinkUiaSend]::GetWindowThreadProcessId($window.Handle, [ref]$targetProcessId)
@@ -170,10 +193,11 @@ try {
 
 $confirmed = $false
 $afterCount = $beforeCount
-for ($attempt = 0; $attempt -lt 14; $attempt++) {
-  Start-Sleep -Milliseconds 180
+for ($attempt = 0; $attempt -lt 5; $attempt++) {
+  Start-Sleep -Milliseconds 260
   $window = Get-CodexWindow
-  $afterCount = Count-VisibleKey $window.Root $key
+  $afterElements = Get-AllElements $window.Root
+  $afterCount = Count-VisibleKey $window.Root $key $afterElements
   if ($afterCount -gt $beforeCount) { $confirmed = $true; break }
 }
 if (-not $confirmed) { throw 'Desktop composer did not confirm the submitted message' }
@@ -185,4 +209,5 @@ if (-not $confirmed) { throw 'Desktop composer did not confirm the submitted mes
   title = $title
   beforeCount = $beforeCount
   afterCount = $afterCount
+  baselineAssistantTexts = @($baselineAssistantTexts)
 } | ConvertTo-Json -Compress

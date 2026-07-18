@@ -56,13 +56,16 @@ Source is under [`android/`](android/README.md). Configure your own HTTPS URL th
 npm run check
 ```
 
-The 1.1.61 build was also checked for:
+The 1.1.62 build was also checked for:
 
-- direct desktop delivery after switching tasks, including the Windows UI Automation fallback;
+- direct desktop delivery after switching tasks, including exact target-title verification in the Windows UI Automation fallback;
+- one user message and one matching assistant reply after a real web-to-desktop send;
+- idempotent replay of the same request without a second desktop submission;
+- a single stable background UI Automation watcher with atomic UTF-8 state updates;
 - stable text and attachment deduplication;
 - a single attachment record for duplicate slash variants of the same Windows path;
 - successful authenticated image preview responses;
-- Android package `top.xionglang.codexassistant`, version code 61, and APK Signature Scheme v2 verification;
+- Android package `top.xionglang.codexassistant`, version code 62, and APK Signature Scheme v2 verification;
 - a generic APK resource scan confirming that no personal domain or access token is embedded.
 
 ## License and attribution
