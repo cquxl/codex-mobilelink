@@ -22,9 +22,26 @@ const CHATGPT_UIA_STATE_FILE = path.join(__dirname, '.runtime', 'chatgpt-uia-sta
 const CHATGPT_UIA_WATCHER_SCRIPT = path.join(__dirname, '.runtime', 'chatgpt-uia-watcher.ps1');
 const CHATGPT_UIA_SELECT_SCRIPT = path.join(__dirname, '.runtime', 'chatgpt-uia-select.ps1');
 const CHATGPT_UIA_SEND_SCRIPT = path.join(__dirname, '.runtime', 'chatgpt-uia-send.ps1');
+const CHATGPT_UIA_WATCHER_LOG = path.join(__dirname, '.runtime', 'chatgpt-uia-watcher.log');
 let chatGptUiaWatcherHealthTimer = null;
+let chatGptUiaWatcherChild = null;
+let chatGptUiaWatcherStartedAt = 0;
+function logChatGptUiaWatcher(event, detail = '') {
+  try {
+    fs.appendFileSync(CHATGPT_UIA_WATCHER_LOG, `${JSON.stringify({
+      timestamp: new Date().toISOString(),
+      event,
+      detail: String(detail || '').slice(0, 1200),
+    })}\n`, 'utf8');
+  } catch {}
+}
 function startChatGptUiaWatcher() {
   if (process.platform !== 'win32' || !fs.existsSync(CHATGPT_UIA_WATCHER_SCRIPT)) return;
+  if (chatGptUiaWatcherChild && chatGptUiaWatcherChild.exitCode === null) {
+    if (Date.now() - chatGptUiaWatcherStartedAt < 60000) return;
+    try { chatGptUiaWatcherChild.kill(); } catch {}
+    chatGptUiaWatcherChild = null;
+  }
   try {
     // Resolve PowerShell explicitly.  The bridge is often launched by a
     // hidden startup task whose PATH does not include System32; in that case
@@ -37,21 +54,54 @@ function startChatGptUiaWatcher() {
       '-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden',
       '-File', CHATGPT_UIA_WATCHER_SCRIPT,
       '-OutputFile', CHATGPT_UIA_STATE_FILE,
-      '-IntervalMs', '350',
-    ], { windowsHide: true, detached: true, stdio: 'ignore', cwd: path.dirname(CHATGPT_UIA_WATCHER_SCRIPT) });
+      '-IntervalMs', '1500',
+    ], { windowsHide: true, detached: false, stdio: 'ignore', cwd: path.dirname(CHATGPT_UIA_WATCHER_SCRIPT) });
+    chatGptUiaWatcherChild = child;
+    chatGptUiaWatcherStartedAt = Date.now();
+    child.once('error', error => logChatGptUiaWatcher('spawn-error', error?.message || error));
+    child.once('exit', (code, signal) => {
+      if (chatGptUiaWatcherChild === child) chatGptUiaWatcherChild = null;
+      logChatGptUiaWatcher('exit', `code=${code}; signal=${signal || ''}`);
+    });
     child.unref();
-  } catch {}
+    logChatGptUiaWatcher('spawn', `pid=${child.pid || 0}`);
+  } catch (error) {
+    logChatGptUiaWatcher('start-error', error?.message || error);
+  }
 }
-function readChatGptUiaSnapshot(maxAgeMs = 3000) {
-  if (process.platform !== 'win32') return null;
+function readChatGptUiaSnapshotFile(file, maxAgeMs = 12000) {
   try {
-    const stat = fs.statSync(CHATGPT_UIA_STATE_FILE);
+    const stat = fs.statSync(file);
     if (Date.now() - stat.mtimeMs > maxAgeMs) return null;
-    const value = JSON.parse(fs.readFileSync(CHATGPT_UIA_STATE_FILE, 'utf8').replace(/^\uFEFF/, ''));
+    const value = JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, ''));
     if (!value || value.available !== true || !String(value.currentTitle || '').trim()) return null;
     return value;
   } catch {
     return null;
+  }
+}
+function readChatGptUiaSnapshot(maxAgeMs = 12000) {
+  if (process.platform !== 'win32') return null;
+  return readChatGptUiaSnapshotFile(CHATGPT_UIA_STATE_FILE, maxAgeMs);
+}
+async function readChatGptUiaSnapshotFresh() {
+  if (process.platform !== 'win32' || !fs.existsSync(CHATGPT_UIA_WATCHER_SCRIPT)) return null;
+  const file = path.join(path.dirname(CHATGPT_UIA_STATE_FILE), `chatgpt-uia-query-${process.pid}-${crypto.randomBytes(6).toString('hex')}.json`);
+  const powershell = process.env.SystemRoot
+    ? path.join(process.env.SystemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
+    : 'powershell.exe';
+  try {
+    const result = await runCommandOutput(powershell, [
+      '-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden',
+      '-File', CHATGPT_UIA_WATCHER_SCRIPT,
+      '-OutputFile', file,
+      '-IntervalMs', '1',
+      '-Once',
+    ], 10000);
+    if (!result.ok) return null;
+    return readChatGptUiaSnapshotFile(file, 15000);
+  } finally {
+    try { fs.unlinkSync(file); } catch {}
   }
 }
 
@@ -120,13 +170,13 @@ function resolveChatGptUiaActiveThread() {
     desktopUi,
   };
 }
-startChatGptUiaWatcher();
+if (!readChatGptUiaSnapshot(15000)) startChatGptUiaWatcher();
 // Keep the observer alive across bridge hot reloads and transient UIA errors.
-// The watcher itself owns a named mutex, so this is safe even if a previous
-// instance is still alive; a second launch exits immediately.
+// The Node parent tracks the child and only replaces a stale or hung watcher,
+// so health checks cannot create a competing full-tree scan.
 if (process.platform === 'win32') {
   chatGptUiaWatcherHealthTimer = setInterval(() => {
-    if (!readChatGptUiaSnapshot(2500)) startChatGptUiaWatcher();
+    if (!readChatGptUiaSnapshot(15000)) startChatGptUiaWatcher();
   }, 5000);
   chatGptUiaWatcherHealthTimer.unref?.();
 }
@@ -7976,7 +8026,13 @@ function isGenericCodexRunningPreview(text = '') {
 }
 
 async function enrichStatusWithLivePreview(status, options = {}) {
-  status = enrichStatusWithWindowsUiaRun(status, options);
+  const uiaRun = activeWindowsUiaSendRun(status?.threadId || options.threadId || '', options.clientRequestId || '');
+  let uiaSnapshot = readChatGptUiaSnapshot(12000);
+  const uiaRunTitle = uiaRun ? resolveChatGptThreadTitle(uiaRun.threadId || status?.threadId || options.threadId || '') : '';
+  if (uiaRun && (!uiaSnapshot || scoreChatGptTaskTitleMatch(uiaRunTitle, uiaSnapshot.currentTitle) < 98)) {
+    uiaSnapshot = await readChatGptUiaSnapshotFresh();
+  }
+  status = enrichStatusWithWindowsUiaRun(status, options, uiaSnapshot);
   if (!status || !status.available || status.status === 'complete' || status.status === 'error') return status;
   if (!status.active && status.status !== 'running' && status.status !== 'waiting') return status;
   const threadId = status.threadId || options.threadId || '';
@@ -11903,7 +11959,7 @@ async function activateChatGptThreadWithUia(threadId = '', cdpError = null) {
   const title = resolveChatGptThreadTitle(threadId);
   if (!title) throw cdpError || new Error(`Cannot resolve ChatGPT task title for ${threadId}`);
 
-  const current = readChatGptUiaSnapshot(5000);
+  const current = readChatGptUiaSnapshot(12000);
   const wantedScore = scoreChatGptTaskTitleMatch(title, current?.currentTitle);
   // Similar task titles are common (for example “手机codex部署” and
   // “手机codex部署1”).  Substring/fuzzy scores are useful for locating a
@@ -11913,28 +11969,32 @@ async function activateChatGptThreadWithUia(threadId = '', cdpError = null) {
   const powershell = process.env.SystemRoot
     ? path.join(process.env.SystemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
     : 'powershell.exe';
+  const payloadFile = path.join(path.dirname(CHATGPT_UIA_STATE_FILE), `uia-select-${process.pid}-${crypto.randomBytes(6).toString('hex')}.json`);
+  fs.writeFileSync(payloadFile, JSON.stringify({
+    title,
+    windowHandle: Number(current?.windowHandle) || 0,
+  }), 'utf8');
   const args = [
     '-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden',
     '-File', CHATGPT_UIA_SELECT_SCRIPT,
-    '-Title', title,
+    '-PayloadFile', payloadFile,
   ];
-  if (Number(current?.windowHandle) > 0) args.push('-WindowHandle', String(current.windowHandle));
-  const selected = await runCommandOutput(powershell, args, 8000);
+  let selected;
+  try {
+    selected = await runCommandOutput(powershell, args, 12000);
+  } finally {
+    try { fs.unlinkSync(payloadFile); } catch {}
+  }
   if (!selected.ok) {
     const error = new Error(selected.stderr || selected.stdout || cdpError?.message || `Unable to select ChatGPT task: ${title}`);
     error.code = 'CHATGPT_UIA_SELECT_FAILED';
     throw error;
   }
-
-  const deadline = Date.now() + 6500;
-  while (Date.now() < deadline) {
-    await delay(160);
-    const snapshot = readChatGptUiaSnapshot(5000);
-    if (scoreChatGptTaskTitleMatch(title, snapshot?.currentTitle) >= 98) return;
-  }
-  const error = new Error(`ChatGPT task click was not confirmed: ${title}`);
-  error.code = 'CHATGPT_UIA_SELECT_UNCONFIRMED';
-  throw error;
+  // The send script immediately performs its own exact header check before
+  // touching the composer. Avoid three extra full UI-tree scans here: on
+  // Windows they compete with the watcher and can delay a single send by a
+  // minute. Standalone selection is subsequently confirmed by the watcher.
+  return;
 }
 
 async function sendChatGptMessageWithUia({ threadId = '', text = '', attachments = [] } = {}) {
@@ -11950,7 +12010,7 @@ async function sendChatGptMessageWithUia({ threadId = '', text = '', attachments
     throw error;
   }
   await activateChatGptThreadWithUia(threadId);
-  const beforeSnapshot = readChatGptUiaSnapshot(5000);
+  const beforeSnapshot = readChatGptUiaSnapshot(12000) || await readChatGptUiaSnapshotFresh();
   const baselineAssistantTexts = Array.isArray(beforeSnapshot?.visibleAssistantTexts)
     ? beforeSnapshot.visibleAssistantTexts.map(item => String(item?.text || '').replace(/\s+/g, ' ').trim()).filter(Boolean)
     : [];
@@ -11983,7 +12043,10 @@ async function sendChatGptMessageWithUia({ threadId = '', text = '', attachments
       error.code = 'CHATGPT_UIA_SEND_UNCONFIRMED';
       throw error;
     }
-    return { ...parsed, baselineAssistantTexts };
+    const directBaseline = Array.isArray(parsed.baselineAssistantTexts)
+      ? parsed.baselineAssistantTexts.map(item => String(item || '').replace(/\s+/g, ' ').trim()).filter(Boolean)
+      : [];
+    return { ...parsed, baselineAssistantTexts: directBaseline.length ? directBaseline : baselineAssistantTexts };
   } finally {
     try { fs.unlinkSync(payloadFile); } catch {}
   }
@@ -12062,11 +12125,11 @@ function activeWindowsUiaSendRun(threadId = '', clientRequestId = '') {
   return [...runs].reverse().find(item => !item.completedAt && Date.now() - item.createdAt < 30 * 60 * 1000) || null;
 }
 
-function enrichStatusWithWindowsUiaRun(status, options = {}) {
+function enrichStatusWithWindowsUiaRun(status, options = {}, snapshotOverride = null) {
   const threadId = status?.threadId || options.threadId || '';
   const run = activeWindowsUiaSendRun(threadId, options.clientRequestId || '');
   if (!run) return status;
-  const snapshot = readChatGptUiaSnapshot(5000);
+  const snapshot = snapshotOverride || readChatGptUiaSnapshot(12000);
   const title = resolveChatGptThreadTitle(threadId);
   if (!snapshot || scoreChatGptTaskTitleMatch(title, snapshot.currentTitle) < 98) return status;
   const rows = windowsUiaAssistantTexts(snapshot);

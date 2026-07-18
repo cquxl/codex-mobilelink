@@ -1,7 +1,8 @@
 param(
   [Parameter(Mandatory = $true)]
   [string]$OutputFile,
-  [int]$IntervalMs = 350
+  [int]$IntervalMs = 350,
+  [switch]$Once
 )
 
 $ErrorActionPreference = 'SilentlyContinue'
@@ -12,20 +13,6 @@ Add-Type -AssemblyName UIAutomationTypes
 # labels from code points so matching remains byte/encoding independent.
 $taskActionName = [string]::Concat([char]20219,[char]21153,[char]25805,[char]20316)
 $pinnedSectionName = [string]::Concat([char]32622,[char]39030)
-
-$sha256 = [Security.Cryptography.SHA256]::Create()
-try {
-  $mutexHash = [BitConverter]::ToString(
-    $sha256.ComputeHash([Text.Encoding]::UTF8.GetBytes($OutputFile))
-  ).Replace('-', '')
-} finally {
-  $sha256.Dispose()
-}
-$mutexName = 'Local\CodexAssistantChatGptUiaWatcher-' + $mutexHash.Substring(0, 20)
-$mutex = [Threading.Mutex]::new($false, $mutexName)
-$mutexAcquired = $false
-try { $mutexAcquired = $mutex.WaitOne(0) } catch [Threading.AbandonedMutexException] { $mutexAcquired = $true }
-if (-not $mutexAcquired) { exit 0 }
 
 function Get-RectValue($element) {
   try {
@@ -47,14 +34,17 @@ function Write-Snapshot($snapshot) {
       New-Item -ItemType Directory -Path $parent -Force | Out-Null
     }
     $tmp = "$OutputFile.$PID.tmp"
-    $snapshot | ConvertTo-Json -Depth 8 -Compress | Set-Content -LiteralPath $tmp -Encoding UTF8
+    $json = $snapshot | ConvertTo-Json -Depth 8 -Compress
+    [IO.File]::WriteAllText($tmp, $json, [Text.UTF8Encoding]::new($false))
+    # Move only a fully written UTF-8 file into place. File.Replace is not
+    # reliable for this app-managed directory on Windows 11 and was silently
+    # leaving the previous snapshot untouched.
     Move-Item -LiteralPath $tmp -Destination $OutputFile -Force
   } catch {}
 }
 
-try {
-  $lastGoodTitle = ''
-  while ($true) {
+$lastGoodTitle = ''
+while ($true) {
     $now = [DateTimeOffset]::UtcNow.ToString('o')
     try {
       $process = Get-Process -Name ChatGPT,Codex -ErrorAction SilentlyContinue |
@@ -63,25 +53,37 @@ try {
         Select-Object -First 1
       if (-not $process) {
         Write-Snapshot ([ordered]@{ ok = $false; available = $false; currentTitle = ''; pinnedTitles = @(); updatedAt = $now; reason = 'window_not_found' })
+        if ($Once) { break }
         Start-Sleep -Milliseconds $IntervalMs
         continue
       }
 
       $root = [Windows.Automation.AutomationElement]::FromHandle($process.MainWindowHandle)
-      $all = $root.FindAll(
-        [Windows.Automation.TreeScope]::Descendants,
-        [Windows.Automation.Condition]::TrueCondition
-      )
       $items = [Collections.Generic.List[object]]::new()
-      for ($i = 0; $i -lt $all.Count; $i++) {
-        $el = $all.Item($i)
-        try {
-          $name = [string]$el.Current.Name
-          $type = [string]$el.Current.ControlType.ProgrammaticName
-          $rect = Get-RectValue $el
-          if ($rect.width -le 0 -or $rect.height -le 0) { continue }
-          $items.Add([pscustomobject]@{ Element = $el; Name = $name.Trim(); Type = $type; Rect = $rect; Index = $i })
-        } catch {}
+      # Query only control types used by the bridge. Reading Current.* for
+      # every node in the Electron accessibility tree can take 15+ seconds
+      # once a long task is open and starves the sender/selector scripts.
+      foreach ($wantedType in @(
+        [Windows.Automation.ControlType]::Text,
+        [Windows.Automation.ControlType]::Button,
+        [Windows.Automation.ControlType]::Group,
+        [Windows.Automation.ControlType]::List
+      )) {
+        $condition = [Windows.Automation.PropertyCondition]::new(
+          [Windows.Automation.AutomationElement]::ControlTypeProperty,
+          $wantedType
+        )
+        $typed = $root.FindAll([Windows.Automation.TreeScope]::Descendants, $condition)
+        for ($i = 0; $i -lt $typed.Count; $i++) {
+          $el = $typed.Item($i)
+          try {
+            $name = [string]$el.Current.Name
+            $type = [string]$el.Current.ControlType.ProgrammaticName
+            $rect = Get-RectValue $el
+            if ($rect.width -le 0 -or $rect.height -le 0) { continue }
+            $items.Add([pscustomobject]@{ Element = $el; Name = $name.Trim(); Type = $type; Rect = $rect })
+          } catch {}
+        }
       }
       # Materialize the generic list before piping it through Where-Object;
       # Windows PowerShell can otherwise treat the List itself as one object
@@ -98,19 +100,20 @@ try {
       $title = ''
       $titleSource = ''
       if ($taskAction) {
-        # In the current ChatGPT shell the selected task title is the UIA
-        # text node immediately preceding the task-action button.  Using
-        # document order avoids confusing transient tool labels such as
-        # "已运行命令" with the task title.
+        # The selected task title sits immediately to the left of the
+        # task-action button. Geometry is more reliable than document order
+        # because the filtered UIA queries above return each control type in
+        # a separate collection.
         $titleCandidates = @($items |
           Where-Object {
             $_.Type -eq 'ControlType.Text' -and $_.Name -and
-            $_.Index -lt $taskAction.Index -and
-            ($taskAction.Index - $_.Index) -le 8 -and
-            $_.Rect.y -ge 35 -and $_.Rect.y -le 105 -and
+            $_.Rect.height -le 32 -and $_.Name.Length -le 100 -and
+            [math]::Abs(($_.Rect.y + ($_.Rect.height / 2)) - ($taskAction.Rect.y + ($taskAction.Rect.height / 2))) -le 18 -and
+            ($taskAction.Rect.x - ($_.Rect.x + $_.Rect.width)) -ge -8 -and
+            ($taskAction.Rect.x - ($_.Rect.x + $_.Rect.width)) -le 260 -and
             $_.Name -notmatch '^(ChatGPT|Codex|ChatGPT 工作|已运行命令|正在运行命令|已编辑文件|编辑了文件|上下文已自动压缩)$'
           } |
-          Sort-Object { $taskAction.Index - $_.Index })
+          Sort-Object { [math]::Abs(($_.Rect.y + ($_.Rect.height / 2)) - ($taskAction.Rect.y + ($taskAction.Rect.height / 2))) }, { $taskAction.Rect.x - ($_.Rect.x + $_.Rect.width) })
         $titleItem = $titleCandidates | Select-Object -First 1
         if ($titleItem) {
           $title = $titleItem.Name
@@ -132,7 +135,8 @@ try {
             $_.Rect.y -ge 56 -and $_.Rect.y -le 82 -and
             $_.Rect.height -le 32 -and $_.Name.Length -le 100 -and
             $_.Name -notmatch '^(ChatGPT|Codex|ChatGPT 工作|工作)$' -and
-            $_.Name -notmatch '^(已运行命令|正在运行命令|已编辑文件|编辑了文件|上下文已自动压缩|正在思考|正在处理.*)$'
+            $_.Name -notmatch '^(已运行命令|正在运行命令|已编辑文件|编辑了文件|上下文已自动压缩|正在思考|正在处理.*)$' -and
+            $_.Name -notmatch '^(Ran command|Edited|Read|Viewed image|Context compacted|\d{1,2}:\d{2}|\u661f\u671f[\u4e00\u4e8c\u4e09\u56db\u4e94\u516d\u65e5\u5929]\s*\d{1,2}:\d{2})$'
           } |
           Sort-Object { [math]::Abs($_.Rect.y - 61) }, { $_.Rect.x })
         $titleItem = $titleCandidates | Select-Object -First 1
@@ -212,12 +216,10 @@ try {
         desktopRunning = $desktopRunning
         updatedAt = $now
       })
+      if ($Once) { break }
     } catch {
       Write-Snapshot ([ordered]@{ ok = $false; available = $false; currentTitle = ''; pinnedTitles = @(); updatedAt = $now; reason = $_.Exception.Message })
+      if ($Once) { break }
     }
-    Start-Sleep -Milliseconds $IntervalMs
-  }
-} finally {
-  try { $mutex.ReleaseMutex() } catch {}
-  $mutex.Dispose()
+  Start-Sleep -Milliseconds $IntervalMs
 }

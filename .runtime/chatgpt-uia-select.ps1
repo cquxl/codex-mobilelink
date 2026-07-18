@@ -1,7 +1,7 @@
 param(
-  [Parameter(Mandatory = $true)]
-  [string]$Title,
-  [int64]$WindowHandle = 0
+  [string]$Title = '',
+  [int64]$WindowHandle = 0,
+  [string]$PayloadFile = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -24,6 +24,13 @@ public static class CodexAssistantUiaMouse {
   public const uint LEFTUP = 0x0004;
 }
 '@
+
+if ($PayloadFile) {
+  $payload = [IO.File]::ReadAllText($PayloadFile, [Text.UTF8Encoding]::new($false)) | ConvertFrom-Json
+  $Title = [string]$payload.title
+  $WindowHandle = [int64]$payload.windowHandle
+}
+if ([string]::IsNullOrWhiteSpace($Title)) { throw 'Task title is required' }
 
 function Find-ChatGptWindow {
   if ($WindowHandle -gt 0) {
