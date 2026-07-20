@@ -225,6 +225,13 @@ while ($true) {
           }
         } catch {}
       }
+      $composerText = ([string]$composerText).Trim()
+      # Keep this newer Chinese placeholder ASCII-safe for Windows PowerShell
+      # 5, which can decode UTF-8-without-BOM source using the system codepage.
+      $casualInputPlaceholder = -join @([char]0x968F, [char]0x5FC3, [char]0x8F93, [char]0x5165)
+      if ($composerText -eq $casualInputPlaceholder -or $composerText -match '^(?:Work with ChatGPT|Ask anything|Message(?: ChatGPT)?|要求后续变更|发送消息给.*)$') {
+        $composerText = ''
+      }
       $assistantLaneRight = $windowRect.x + ($windowRect.width * 0.58)
       $visibleAssistantTexts = @($items |
         Where-Object {

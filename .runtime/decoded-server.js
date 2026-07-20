@@ -6233,7 +6233,7 @@ async function handleCodexGuiStatus(req, res) {
         title: String(uiaActive.desktopUi.currentTitle || uiaActive.thread.name || ''),
       });
       let desktopComposerText = String(uiaActive.desktopUi.composerText || '').trim();
-      if (/^(?:Work with ChatGPT|Ask anything|Message(?: ChatGPT)?|要求后续变更|发送消息给.*)$/i.test(desktopComposerText)) desktopComposerText = '';
+      if (/^(?:Work with ChatGPT|Ask anything|Message(?: ChatGPT)?|要求后续变更|发送消息给.*|随心输入)$/i.test(desktopComposerText)) desktopComposerText = '';
       return json(res, 200, {
         ok: true,
         available: true,

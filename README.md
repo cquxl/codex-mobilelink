@@ -56,10 +56,11 @@ Source is under [`android/`](android/README.md). Configure your own HTTPS URL th
 npm run check
 ```
 
-The 1.1.63 build was also checked for:
+The 1.1.64 build was also checked for:
 
 - bidirectional task switching by immutable session ID, including two tasks with the same display title;
 - low-latency bidirectional draft mirroring, including Unicode text and explicit draft clearing;
+- desktop variants whose empty composer is exposed as the Chinese `随心输入` placeholder;
 - global and project-scoped new-task creation followed by first-message delivery;
 - direct desktop delivery after switching tasks, including exact target-session verification in the Windows UI Automation fallback;
 - one user message and one matching assistant reply after a real web-to-desktop send;
@@ -69,7 +70,7 @@ The 1.1.63 build was also checked for:
 - stable text and attachment deduplication;
 - a single attachment record for duplicate slash variants of the same Windows path;
 - successful authenticated image preview responses;
-- Android package `top.xionglang.codexassistant`, version code 63, and APK Signature Scheme v2 verification;
+- Android package `top.xionglang.codexassistant`, version code 64, and APK Signature Scheme v2 verification;
 - a generic APK resource scan confirming that no personal domain or access token is embedded.
 
 ## License and attribution

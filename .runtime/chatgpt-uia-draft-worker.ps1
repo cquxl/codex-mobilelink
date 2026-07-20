@@ -223,7 +223,8 @@ function Get-ComposerElementText($element) {
 
 function Normalize-ComposerText([string]$value) {
   $normalized = ([string]$value).Trim()
-  if ($normalized -match '^(?:Work with ChatGPT|Ask anything|Message(?: ChatGPT)?|要求后续变更|发送消息给.*)$') { return '' }
+  $casualInputPlaceholder = -join @([char]0x968F, [char]0x5FC3, [char]0x8F93, [char]0x5165)
+  if ($normalized -eq $casualInputPlaceholder -or $normalized -match '^(?:Work with ChatGPT|Ask anything|Message(?: ChatGPT)?|要求后续变更|发送消息给.*)$') { return '' }
   return $normalized -replace "`r`n", "`n"
 }
 
