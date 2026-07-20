@@ -592,6 +592,24 @@ function discoverCodexSwitcherHomeDirs() {
   return dirs;
 }
 
+function resolveNativeUserHomeDirs() {
+  const candidates = [];
+  if (IS_WINDOWS) {
+    // A launcher may point USERPROFILE/HOME at a CodexSwitcher profile while
+    // Codex Desktop continues writing live sessions under the real Windows
+    // account. Derive that account independently so duplicate session IDs are
+    // resolved using the newest actual session file.
+    const homeDrivePath = `${process.env.HOMEDRIVE || ''}${process.env.HOMEPATH || ''}`;
+    if (homeDrivePath) candidates.push(homeDrivePath);
+    for (const appDataDir of [process.env.LOCALAPPDATA, process.env.APPDATA]) {
+      if (!appDataDir) continue;
+      candidates.push(path.resolve(appDataDir, '..', '..'));
+    }
+  }
+  candidates.push(os.homedir());
+  return uniqueExistingDirectories(candidates);
+}
+
 function resolveCodexHomeDirs() {
   const envHomes = String(process.env.CODEX_HOME || process.env.CODEX_HOME_DIR || '')
     .split(path.delimiter)
@@ -599,7 +617,7 @@ function resolveCodexHomeDirs() {
     .filter(Boolean);
   return uniqueExistingDirectories([
     ...envHomes,
-    path.join(os.homedir(), '.codex'),
+    ...resolveNativeUserHomeDirs().map(dir => path.join(dir, '.codex')),
     ...discoverCodexSwitcherHomeDirs(),
   ]);
 }
@@ -2758,6 +2776,24 @@ function findCodexSessionFileByThreadId(threadId) {
   return best && best.file;
 }
 
+function latestCodexSessionFilesByThreadId(files = []) {
+  const latestById = new Map();
+  for (const file of files) {
+    const threadId = threadIdFromSessionFile(file);
+    if (!isCodexThreadId(threadId)) continue;
+    try {
+      const stat = fs.statSync(file);
+      const previous = latestById.get(threadId);
+      if (!previous || stat.mtimeMs > previous.mtimeMs || (stat.mtimeMs === previous.mtimeMs && stat.size > previous.size)) {
+        latestById.set(threadId, { file, mtimeMs: stat.mtimeMs, size: stat.size });
+      }
+    } catch {
+      // Ignore session copies that disappear during discovery.
+    }
+  }
+  return [...latestById.values()].map(item => item.file);
+}
+
 function isCodexThreadId(value) {
   return typeof value === 'string' && /^[a-f0-9]{8}-[a-f0-9-]{27,}$/i.test(value);
 }
@@ -3555,7 +3591,7 @@ function listCodexThreads(limit = 80, options = {}) {
   const archivedThreadIds = new Set(miniState.archivedThreadIds || []);
   const titleOverrides = miniState.titleOverrides || {};
   const byId = readThreadIndex();
-  for (const file of sessionFiles) {
+  for (const file of latestCodexSessionFilesByThreadId(sessionFiles)) {
     const match = path.basename(file).match(/([a-f0-9]{8}-[a-f0-9-]{27,})\.jsonl$/i);
     if (!match) continue;
     const id = match[1];

@@ -13,8 +13,8 @@ android {
         applicationId "top.xionglang.codexassistant"
         minSdk 26
         targetSdk 35
-        versionCode 65
-        versionName "1.1.65"
+        versionCode 66
+        versionName "1.1.66"
         resValue "string", "codex_url", notebookUrl
         resValue "string", "codex_url_notebook", notebookUrl
         resValue "string", "codex_url_desktop", desktopUrl
