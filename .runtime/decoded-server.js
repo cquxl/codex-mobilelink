@@ -155,6 +155,9 @@ function readChatGptUiaSnapshot(maxAgeMs = 12000) {
         const observedAt = Date.parse(String(draftState.composerObservedAt || ''));
         if (Number.isFinite(observedAt) && Date.now() - observedAt <= 2000) {
           snapshot.composerText = String(draftState.composerText || '');
+          if (Array.isArray(draftState.composerAttachments)) {
+            snapshot.composerAttachments = draftState.composerAttachments.slice(0, 20);
+          }
           snapshot.composerObservedAt = String(draftState.composerObservedAt || '');
         }
       }
@@ -365,9 +368,19 @@ function resolveChatGptUiaActiveThread() {
   // display titles are deliberately never used as identity because multiple
   // tasks may have exactly the same title.
   const loggedThreadId = readCodexDesktopActiveThreadId();
-  const exactThreadId = isCodexThreadId(loggedThreadId)
-    ? loggedThreadId
-    : (isCodexThreadId(lastChatGptUiaActivation.threadId) ? lastChatGptUiaActivation.threadId : '');
+  const recentActivationId = isCodexThreadId(lastChatGptUiaActivation.threadId)
+    && Date.now() - Number(lastChatGptUiaActivation.at || 0) < 2 * 60 * 1000
+    ? lastChatGptUiaActivation.threadId
+    : '';
+  const recentActivationTitle = recentActivationId ? resolveChatGptThreadTitle(recentActivationId) : '';
+  const visibleStillMatchesRecentActivation = Boolean(recentActivationTitle && desktopUi.currentTitle
+    && scoreChatGptTaskTitleMatch(recentActivationTitle, desktopUi.currentTitle) >= 90);
+  // The desktop route log can lag behind an official deep-link switch. Keep
+  // the freshly selected session while the visible header still matches it;
+  // a genuine manual desktop switch changes that header and releases the log.
+  const exactThreadId = visibleStillMatchesRecentActivation
+    ? recentActivationId
+    : (isCodexThreadId(loggedThreadId) ? loggedThreadId : recentActivationId);
   if (!exactThreadId) return null;
   const exactThread = (chatGptUiaThreadLookup.threads || []).find(item => item?.id === exactThreadId) || {
     id: exactThreadId,
@@ -687,6 +700,7 @@ const SPEED_MODE_TARGETS = {
   fast: { key: 'fast', label: '快速', displayName: '快速', aliases: ['快速', 'Fast'] },
 };
 const recentSendRequests = new Map();
+const composerDraftAttachmentCache = new Map();
 const recentSendFingerprints = new Map();
 const windowsUiaSendRuns = new Map();
 const WINDOWS_UIA_SEND_RUNS_FILE = path.join(__dirname, '.runtime', 'windows-uia-send-runs.json');
@@ -6251,6 +6265,9 @@ async function handleCodexGuiStatus(req, res) {
           available: uiaActive.desktopUi.available === true,
           currentTitle: String(uiaActive.desktopUi.currentTitle || ''),
           composerText: desktopComposerText,
+          composerAttachments: Array.isArray(uiaActive.desktopUi.composerAttachments)
+            ? uiaActive.desktopUi.composerAttachments.slice(0, 20)
+            : [],
           visibleAssistantTexts: Array.isArray(uiaActive.desktopUi.visibleAssistantTexts)
             ? uiaActive.desktopUi.visibleAssistantTexts.slice(-24)
             : [],
@@ -6302,6 +6319,12 @@ async function handleSelectThread(req, res) {
 
   try {
     await activateCodexThread(threadId);
+    if (IS_WINDOWS && (lastChatGptUiaActivation.threadId !== threadId
+      || Date.now() - Number(lastChatGptUiaActivation.at || 0) > 30000)) {
+      const error = new Error(`Desktop session ${threadId} was not confirmed`);
+      error.code = 'CHATGPT_UIA_SESSION_NOT_CONFIRMED';
+      throw error;
+    }
     const canonicalState = updateCodexMiniActiveThread(threadId, 'web-select', {
       title: typeof payload.title === 'string' ? payload.title : (typeof payload.threadTitle === 'string' ? payload.threadTitle : ''),
     });
@@ -12156,6 +12179,7 @@ async function focusTarget(target, threadId = '', options = {}) {
 }
 
 async function activateCodexThread(threadId = '', options = {}) {
+  logChatGptUiaWatcher('activate-request', `${threadId};windows=${IS_WINDOWS};selectScript=${fs.existsSync(CHATGPT_UIA_SELECT_SCRIPT)}`);
   if (!isCodexThreadId(threadId)) return;
   if (options.allowCached && hasFreshCodexThreadActivation(threadId)) return;
   if (IS_WINDOWS && fs.existsSync(CHATGPT_UIA_SELECT_SCRIPT)) {
@@ -12184,6 +12208,7 @@ function resolveChatGptThreadTitle(threadId = '') {
 }
 
 async function activateChatGptThreadWithUia(threadId = '', cdpError = null) {
+  logChatGptUiaWatcher('activate-uia', `${threadId}`);
   if (!fs.existsSync(CHATGPT_UIA_SELECT_SCRIPT)) throw cdpError || new Error('ChatGPT UIA selector is unavailable');
   const current = readChatGptUiaSnapshot(12000);
   const cachedThread = (chatGptUiaThreadLookup.threads || []).find(item => item?.id === threadId);
@@ -12205,6 +12230,7 @@ async function activateChatGptThreadWithUia(threadId = '', cdpError = null) {
     ? path.join(process.env.SystemRoot, 'explorer.exe')
     : 'explorer.exe';
   const deepLink = `codex://threads/${threadId}`;
+  const title = cachedTitle || resolveChatGptThreadTitle(threadId);
   try {
     const navigation = spawn(explorer, [deepLink], {
       windowsHide: true,
@@ -12212,15 +12238,39 @@ async function activateChatGptThreadWithUia(threadId = '', cdpError = null) {
       stdio: 'ignore',
     });
     navigation.unref();
-    lastChatGptUiaActivation = { threadId, at: Date.now() };
-    // The immutable session-id deep link is the authoritative navigation.
-    // Allow the desktop composer to hydrate, but do not rescan or match by
-    // display title because titles are neither unique nor stable.
-    await delay(550);
-    return;
+    // The immutable session-id deep link is the authoritative navigation, but
+    // launching the URI only proves Windows accepted it.  Do not publish a
+    // successful selection until the Codex window has actually hydrated the
+    // requested task; otherwise a draft can be written into the previous task.
+    const baselineTitle = String(current?.currentTitle || '').trim();
+    const deadline = Date.now() + 12000;
+    while (Date.now() < deadline) {
+      await delay(300);
+      const observed = readChatGptUiaSnapshot(2500);
+      const observedTitle = String(observed?.currentTitle || '').trim();
+      if (!observedTitle) continue;
+      const titleChanged = !baselineTitle || normalizeChatGptTaskTitle(observedTitle) !== normalizeChatGptTaskTitle(baselineTitle);
+      const titleLooksLikeTarget = title && scoreChatGptTaskTitleMatch(title, observedTitle) >= 90;
+      // The official deep link is the identity source. The UI watcher only
+      // confirms that the visible desktop header settled; Codex may append a
+      // numeric suffix to duplicate display titles.
+      if (titleChanged || titleLooksLikeTarget) {
+        logChatGptUiaWatcher('activate-confirmed', `${threadId};observed=${observedTitle};baseline=${baselineTitle}`);
+        lastChatGptUiaActivation = { threadId, at: Date.now() };
+        return;
+      }
+    }
   } catch {}
-  const title = cachedTitle || resolveChatGptThreadTitle(threadId);
   if (!title) throw cdpError || new Error(`Cannot resolve ChatGPT task title for ${threadId}`);
+  // Do not fall back to a title-only sidebar click after an accepted
+  // session-ID deep link. Duplicate display titles are common, and choosing
+  // the first matching row can silently redirect drafts/messages to a
+  // different session. A caller must receive a hard confirmation failure.
+  const sessionError = new Error(`Desktop did not confirm session ${threadId} after deep-link navigation`);
+  sessionError.code = 'CHATGPT_UIA_SESSION_NOT_CONFIRMED';
+  logChatGptUiaWatcher('activate-not-confirmed', `${threadId};title=${title}`);
+  throw sessionError;
+  /*
   const powershell = process.env.SystemRoot
     ? path.join(process.env.SystemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
     : 'powershell.exe';
@@ -12257,9 +12307,10 @@ async function activateChatGptThreadWithUia(threadId = '', cdpError = null) {
   // Windows they compete with the watcher and can delay a single send by a
   // minute. Standalone selection is subsequently confirmed by the watcher.
   return;
+  */
 }
 
-async function sendChatGptMessageWithUiaWithoutWatcher({ threadId = '', titleOverride = '', text = '', attachments = [], skipActivation = false } = {}) {
+async function sendChatGptMessageWithUiaWithoutWatcher({ threadId = '', titleOverride = '', text = '', attachments = [], preserveExistingAttachments = false, skipActivation = false } = {}) {
   if (!IS_WINDOWS || !fs.existsSync(CHATGPT_UIA_SEND_SCRIPT)) {
     const error = new Error('Windows UI Automation sender is unavailable');
     error.code = 'CHATGPT_UIA_SEND_UNAVAILABLE';
@@ -12280,7 +12331,10 @@ async function sendChatGptMessageWithUiaWithoutWatcher({ threadId = '', titleOve
   fs.writeFileSync(payloadFile, JSON.stringify({
     title,
     text: String(text || ''),
-    attachmentPaths: (attachments || []).map(item => item?.filePath).filter(Boolean),
+    attachmentPaths: preserveExistingAttachments
+      ? []
+      : (attachments || []).map(item => item?.filePath).filter(Boolean),
+    preserveExistingAttachments: preserveExistingAttachments === true,
   }), 'utf8');
   const powershell = process.env.SystemRoot
     ? path.join(process.env.SystemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
@@ -12342,7 +12396,7 @@ async function sendNewChatGptMessageWithUia(options = {}) {
   }
 }
 
-async function setChatGptDraftWithUia({ threadId = '', text = '' } = {}) {
+async function setChatGptDraftWithUia({ threadId = '', text = '', attachments = [], attachmentSignature = '', preserveExistingAttachmentCount = 0 } = {}) {
   if (!IS_WINDOWS || !isCodexThreadId(threadId) || !fs.existsSync(CHATGPT_UIA_DRAFT_WORKER_SCRIPT)) {
     const error = new Error('Windows desktop draft synchronization is unavailable');
     error.code = 'CHATGPT_UIA_DRAFT_UNAVAILABLE';
@@ -12351,7 +12405,18 @@ async function setChatGptDraftWithUia({ threadId = '', text = '' } = {}) {
   startChatGptUiaDraftWorker();
   const cachedSessionIsTarget = lastChatGptUiaActivation.threadId === threadId
     && Date.now() - Number(lastChatGptUiaActivation.at || 0) < 30 * 60 * 1000;
-  if (!cachedSessionIsTarget) {
+  const currentSnapshot = readChatGptUiaSnapshot(15000);
+  const resolvedTitle = resolveChatGptThreadTitle(threadId);
+  const currentLooksLikeTarget = Boolean(resolvedTitle && currentSnapshot?.currentTitle
+    && scoreChatGptTaskTitleMatch(resolvedTitle, currentSnapshot.currentTitle) >= 90);
+  if (!cachedSessionIsTarget && currentLooksLikeTarget) {
+    // A session-ID deep link may already have landed while the watcher was
+    // being restarted. The desktop title can carry a numeric duplicate
+    // suffix, so accept the stable visible target and bind the in-memory
+    // session identity before writing the draft.
+    lastChatGptUiaActivation = { threadId, at: Date.now() };
+  }
+  if (!cachedSessionIsTarget && !currentLooksLikeTarget) {
     // The deep link contains the immutable session id. Never select a draft
     // target by title: two tasks are allowed to have the same display name.
     await activateChatGptThreadWithUia(threadId);
@@ -12368,7 +12433,10 @@ async function setChatGptDraftWithUia({ threadId = '', text = '' } = {}) {
   // blank for one animation frame while the composer is already hydrated.
   // The session id was established by the deep link, so use the fresh raw
   // geometry instead of falling back to a stale title-derived identity.
-  const snapshot = readChatGptUiaRawSnapshot(5000);
+  // A full Electron UIA tree walk can take well over five seconds on a long
+  // task. The worker re-validates the handle and composer geometry before it
+  // types, so allow the most recent stable geometry for up to 30 seconds.
+  const snapshot = readChatGptUiaRawSnapshot(30000);
   if (!snapshot?.windowHandle || !snapshot?.composerRect) {
     const error = new Error('Windows desktop composer is unavailable');
     error.code = 'CHATGPT_UIA_DRAFT_UNAVAILABLE';
@@ -12379,10 +12447,24 @@ async function setChatGptDraftWithUia({ threadId = '', text = '' } = {}) {
     id: commandId,
     threadId,
     text: String(text || ''),
+    attachmentPaths: (attachments || []).map(item => String(item?.filePath || '')).filter(Boolean),
+    attachmentNames: (attachments || []).map(item => String(item?.name || path.basename(item?.filePath || ''))),
+    attachmentSignature: String(attachmentSignature || ''),
+    preserveExistingAttachmentCount: Math.max(0, Number(preserveExistingAttachmentCount) || 0),
     windowHandle: Number(snapshot.windowHandle),
     createdAt: new Date().toISOString(),
   });
-  const deadline = Date.now() + 6500;
+  // Text-only draft updates are nearly instantaneous. Attachment updates also
+  // have to open the native picker and wait for Codex Desktop to ingest the
+  // selected files.  Do not hold the HTTP request open until that native
+  // operation completes: the public HTTPS relay may close a long request
+  // before the desktop picker finishes.  A pending response is still an
+  // accepted session-ID command; the UI watcher will publish the attachment
+  // thumbnail as soon as ingestion completes.
+  const attachmentWork = (attachments || []).length > 0
+    || Number(preserveExistingAttachmentCount) > 0
+    || Boolean(String(attachmentSignature || ''));
+  const deadline = Date.now() + (attachmentWork ? 8500 : 6500);
   while (Date.now() < deadline) {
     try {
       const state = JSON.parse(fs.readFileSync(CHATGPT_UIA_DRAFT_STATE_FILE, 'utf8').replace(/^\uFEFF/, ''));
@@ -12398,6 +12480,16 @@ async function setChatGptDraftWithUia({ threadId = '', text = '' } = {}) {
       if (error?.code === 'CHATGPT_UIA_DRAFT_NOT_CONFIRMED') throw error;
     }
     await delay(60);
+  }
+  if (attachmentWork) {
+    return {
+      ok: true,
+      accepted: true,
+      confirmed: false,
+      pending: true,
+      method: 'windows-uia-draft-message-pending',
+      commandId,
+    };
   }
   const error = new Error('Windows desktop draft confirmation timed out');
   error.code = 'CHATGPT_UIA_DRAFT_NOT_CONFIRMED';
@@ -12469,13 +12561,44 @@ async function handleCodexDraft(req, res) {
   if (!isCodexThreadId(threadId)) return json(res, 400, { ok: false, code: 'THREAD_REQUIRED', message: '缺少有效的 session ID。' });
   if (text.length > 100000) return json(res, 413, { ok: false, code: 'DRAFT_TOO_LARGE', message: '草稿内容过长。' });
   try {
-    const result = await setChatGptDraftWithUia({ threadId, text });
+    const incomingAttachments = Array.isArray(payload.attachments) ? payload.attachments : [];
+    const desktopAttachments = incomingAttachments.filter(item => String(item?.origin || '') === 'desktop');
+    const uploadAttachments = incomingAttachments.filter(item => String(item?.origin || '') !== 'desktop');
+    if (MAX_ATTACHMENTS > 0 && incomingAttachments.length > MAX_ATTACHMENTS) {
+      return json(res, 400, { ok: false, code: 'BAD_ATTACHMENT', message: `附件最多一次同步 ${MAX_ATTACHMENTS} 个。` });
+    }
+    const attachmentSignature = String(payload.attachmentSignature || crypto.createHash('sha256')
+      .update(JSON.stringify(incomingAttachments.map(item => ({
+        name: String(item?.name || ''),
+        type: String(item?.type || ''),
+        dataUrl: String(item?.dataUrl || ''),
+      }))))
+      .digest('hex'));
+    let cached = composerDraftAttachmentCache.get(threadId);
+    const cacheUsable = cached?.signature === attachmentSignature
+      && (cached.attachments || []).every(item => item?.filePath && fs.existsSync(item.filePath));
+    if (!cacheUsable) {
+      const decoded = decodeAttachments(uploadAttachments, `draft-${threadId}-${attachmentSignature.slice(0, 16)}`);
+      cached = { signature: attachmentSignature, attachments: decoded, updatedAt: Date.now() };
+      composerDraftAttachmentCache.set(threadId, cached);
+    } else {
+      cached.updatedAt = Date.now();
+    }
+    const result = await setChatGptDraftWithUia({
+      threadId,
+      text,
+      attachments: cached.attachments || [],
+      attachmentSignature,
+      preserveExistingAttachmentCount: desktopAttachments.length,
+    });
     return json(res, 200, {
       ok: true,
       threadId,
       text,
       method: result.method,
       commandId: result.commandId || '',
+      attachmentCount: (cached.attachments || []).length + desktopAttachments.length,
+      attachmentSignature,
       accepted: result.accepted === true,
       updatedAt: new Date().toISOString(),
     });
@@ -13515,13 +13638,18 @@ async function handleSend(req, res) {
       });
     }
   }
+  const requestedAttachments = Array.isArray(payload.attachments) ? payload.attachments : [];
+  const desktopComposerAttachments = requestedAttachments.filter(item => String(item?.origin || '') === 'desktop');
   let attachments = [];
   try {
-    attachments = decodeAttachments(payload.attachments, clientRequestId);
+    attachments = decodeAttachments(
+      requestedAttachments.filter(item => String(item?.origin || '') !== 'desktop'),
+      clientRequestId,
+    );
   } catch (error) {
     return json(res, 400, { ok: false, code: 'BAD_ATTACHMENT', message: error.message || '附件不正确。' });
   }
-  if (!text.trim() && !attachments.length) {
+  if (!text.trim() && !attachments.length && !desktopComposerAttachments.length) {
     return json(res, 400, { ok: false, code: 'EMPTY_MESSAGE', message: '请输入文字或添加附件。' });
   }
   if (text.length > MAX_TEXT_LENGTH) {
@@ -13597,7 +13725,12 @@ async function handleSend(req, res) {
       && !isRemoteThreadSend
       && Date.now() - Number(lastChatGptUiaNewThreadActivation.at || 0) < 2 * 60 * 1000;
     const sendWithWindowsUia = async () => {
-      const uiaSend = await sendChatGptMessageWithUia({ threadId: selectedThreadId, text, attachments });
+      const uiaSend = await sendChatGptMessageWithUia({
+        threadId: selectedThreadId,
+        text,
+        attachments,
+        preserveExistingAttachments: requestedAttachments.length > 0,
+      });
       if (!uiaSend?.ok) throw new Error('Windows UI Automation sender did not return success');
       // Once the native sender has pressed Enter, it is the sole owner of this
       // user action.  A busy desktop task can keep that submission queued for
@@ -13648,6 +13781,7 @@ async function handleSend(req, res) {
       } else {
         // Resume through the official Codex CLI only when no user message was
         // written by UIA. This path does not touch the desktop composer/draft.
+        if (desktopComposerAttachments.length) throw directUiaError;
         const cliSafe = (attachments || []).every(item => item?.kind === 'image');
         if (!cliSafe) throw directUiaError;
         const fallback = await runCodexCliFallback({
@@ -13691,6 +13825,7 @@ async function handleSend(req, res) {
       }
       if (!sendMethod.startsWith('windows-uia')) {
         if (isRemoteThreadSend) throw uiaError || error;
+        if (desktopComposerAttachments.length) throw uiaError || error;
         const fallback = await runCodexCliFallback({
           threadId: selectedThreadId,
           text,

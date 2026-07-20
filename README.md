@@ -18,11 +18,11 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/cquxl/codex-mobilelink/releases/tag/v1.1.64"><strong>查看 v1.1.64</strong></a>
+  <a href="https://github.com/cquxl/codex-mobilelink/releases/tag/v1.1.65"><strong>查看 v1.1.65</strong></a>
   ·
-  <a href="https://github.com/cquxl/codex-mobilelink/releases/download/v1.1.64/CodexMobileLink-v1.1.64-debug.apk"><strong>下载通用 APK</strong></a>
+  <a href="https://github.com/cquxl/codex-mobilelink/releases/download/v1.1.65/CodexMobileLink-v1.1.65-debug.apk"><strong>下载通用 APK</strong></a>
   ·
-  <a href="https://github.com/cquxl/codex-mobilelink/releases/download/v1.1.64/CodexMobileLink-Personal-v1.1.64-debug.apk"><strong>下载个人版 APK</strong></a>
+  <a href="https://github.com/cquxl/codex-mobilelink/releases/download/v1.1.65/CodexMobileLink-Personal-v1.1.65-debug.apk"><strong>下载个人版 APK</strong></a>
 </p>
 
 > [!IMPORTANT]
@@ -121,8 +121,8 @@ Android 工程位于 [`android/`](android/README.md)，本质上是一个轻量�
 
 | 版本 | 适用场景 | 下载 |
 | --- | --- | --- |
-| 通用版 v1.1.64 | 第一次部署，打开后填写自己的电脑地址和令牌 | [CodexMobileLink-v1.1.64-debug.apk](https://github.com/cquxl/codex-mobilelink/releases/download/v1.1.64/CodexMobileLink-v1.1.64-debug.apk) |
-| 个人版 v1.1.64 | 已预设笔记本与实验室台式机入口，仍需用户输入令牌 | [CodexMobileLink-Personal-v1.1.64-debug.apk](https://github.com/cquxl/codex-mobilelink/releases/download/v1.1.64/CodexMobileLink-Personal-v1.1.64-debug.apk) |
+| 通用版 v1.1.65 | 第一次部署，打开后填写自己的电脑地址和令牌 | [CodexMobileLink-v1.1.65-debug.apk](https://github.com/cquxl/codex-mobilelink/releases/download/v1.1.65/CodexMobileLink-v1.1.65-debug.apk) |
+| 个人版 v1.1.65 | 已预设笔记本与实验室台式机入口，仍需用户输入令牌 | [CodexMobileLink-Personal-v1.1.65-debug.apk](https://github.com/cquxl/codex-mobilelink/releases/download/v1.1.65/CodexMobileLink-Personal-v1.1.65-debug.apk) |
 
 > 两个 APK 都不应内置任何访问令牌。个人版只预设设备入口，适合维护者自己的多设备环境。
 

@@ -8,6 +8,14 @@ param(
 $ErrorActionPreference = 'SilentlyContinue'
 Add-Type -AssemblyName UIAutomationClient
 Add-Type -AssemblyName UIAutomationTypes
+Add-Type -AssemblyName System.Drawing
+Add-Type @'
+using System;
+using System.Runtime.InteropServices;
+public static class CodexMobileLinkWatcherCapture {
+  [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr hWnd, IntPtr hdc, uint flags);
+}
+'@
 $createdMutex = $false
 $watcherMutex = New-Object Threading.Mutex($true, 'Local\CodexMobileLinkUiaWatcher', [ref]$createdMutex)
 if (-not $createdMutex) { exit 0 }
@@ -46,7 +54,71 @@ function Write-Snapshot($snapshot) {
   } catch {}
 }
 
+function Get-AttachmentLabel($element, [int]$index) {
+  try {
+    $parent = [Windows.Automation.TreeWalker]::ControlViewWalker.GetParent($element)
+    if ($parent) {
+      $rows = $parent.FindAll([Windows.Automation.TreeScope]::Descendants, [Windows.Automation.Condition]::TrueCondition)
+      for ($i = 0; $i -lt $rows.Count; $i++) {
+        $name = ([string]$rows.Item($i).Current.Name).Trim()
+        if (-not $name -or $name -eq [string]$element.Current.Name) { continue }
+        if ($name -match '(?i)(?:remove|delete|移除|删除)\s*(.+)$' -and $Matches[1].Trim()) { return $Matches[1].Trim() }
+        if ($name -match '(?i)\.(?:png|jpe?g|gif|bmp|webp|tiff?)$') { return $name }
+      }
+    }
+  } catch {}
+  return "desktop-image-$index.png"
+}
+
+function Get-ElementPreviewDataUrl([IntPtr]$windowHandle, $windowRect, $rect) {
+  $bitmap = $null
+  $graphics = $null
+  $crop = $null
+  $thumb = $null
+  $thumbGraphics = $null
+  $stream = $null
+  try {
+    $windowWidth = [Math]::Max(1, [int][Math]::Ceiling($windowRect.width))
+    $windowHeight = [Math]::Max(1, [int][Math]::Ceiling($windowRect.height))
+    $bitmap = New-Object Drawing.Bitmap($windowWidth, $windowHeight, [Drawing.Imaging.PixelFormat]::Format32bppArgb)
+    $graphics = [Drawing.Graphics]::FromImage($bitmap)
+    $hdc = $graphics.GetHdc()
+    try {
+      if (-not [CodexMobileLinkWatcherCapture]::PrintWindow($windowHandle, $hdc, 2)) { return '' }
+    } finally {
+      $graphics.ReleaseHdc($hdc)
+    }
+    $left = [Math]::Max(0, [int][Math]::Floor([double]$rect.x - [double]$windowRect.x))
+    $top = [Math]::Max(0, [int][Math]::Floor([double]$rect.y - [double]$windowRect.y))
+    $width = [Math]::Min($windowWidth - $left, [Math]::Max(1, [int][Math]::Ceiling([double]$rect.width)))
+    $height = [Math]::Min($windowHeight - $top, [Math]::Max(1, [int][Math]::Ceiling([double]$rect.height)))
+    if ($width -lt 8 -or $height -lt 8) { return '' }
+    $crop = $bitmap.Clone((New-Object Drawing.Rectangle($left, $top, $width, $height)), [Drawing.Imaging.PixelFormat]::Format32bppArgb)
+    $scale = [Math]::Min(1.0, 160.0 / [Math]::Max($width, $height))
+    $thumbWidth = [Math]::Max(1, [int][Math]::Round($width * $scale))
+    $thumbHeight = [Math]::Max(1, [int][Math]::Round($height * $scale))
+    $thumb = New-Object Drawing.Bitmap($thumbWidth, $thumbHeight, [Drawing.Imaging.PixelFormat]::Format32bppArgb)
+    $thumbGraphics = [Drawing.Graphics]::FromImage($thumb)
+    $thumbGraphics.InterpolationMode = [Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
+    $thumbGraphics.DrawImage($crop, 0, 0, $thumbWidth, $thumbHeight)
+    $stream = New-Object IO.MemoryStream
+    $thumb.Save($stream, [Drawing.Imaging.ImageFormat]::Png)
+    return 'data:image/png;base64,' + [Convert]::ToBase64String($stream.ToArray())
+  } catch {
+    return ''
+  } finally {
+    if ($stream) { $stream.Dispose() }
+    if ($thumbGraphics) { $thumbGraphics.Dispose() }
+    if ($thumb) { $thumb.Dispose() }
+    if ($crop) { $crop.Dispose() }
+    if ($graphics) { $graphics.Dispose() }
+    if ($bitmap) { $bitmap.Dispose() }
+  }
+}
+
 $lastGoodTitle = ''
+$lastAttachmentSignature = ''
+$lastComposerAttachments = @()
 while ($true) {
     $now = [DateTimeOffset]::UtcNow.ToString('o')
     try {
@@ -70,7 +142,8 @@ while ($true) {
         [Windows.Automation.ControlType]::Text,
         [Windows.Automation.ControlType]::Button,
         [Windows.Automation.ControlType]::Group,
-        [Windows.Automation.ControlType]::List
+        [Windows.Automation.ControlType]::List,
+        [Windows.Automation.ControlType]::Image
       )) {
         $condition = [Windows.Automation.PropertyCondition]::new(
           [Windows.Automation.AutomationElement]::ControlTypeProperty,
@@ -216,6 +289,50 @@ while ($true) {
           height = [int]$candidateRect.height
         }
       } else { $null }
+      $composerAttachments = @()
+      if ($composerRect) {
+        $attachmentRows = @()
+        $attachmentControlNames = @(
+          (-join @([char]29992,[char]25143,[char]38468,[char]20214)),
+          'User attachment'
+        )
+        foreach ($candidate in @($items)) {
+          if ($null -eq $candidate -or $null -eq $candidate.Rect) { continue }
+          $rect = $candidate.Rect
+          if ([string]$candidate.Type -eq 'ControlType.Image' -and
+              $attachmentControlNames -contains ([string]$candidate.Name) -and
+              [double]$rect.width -ge 36 -and [double]$rect.height -ge 36 -and
+              [double]$rect.x -ge ([double]$composerRect.x - 12) -and [double]$rect.x -lt ([double]$composerRect.x + [double]$composerRect.width) -and
+              [double]$rect.y -ge ([Math]::Max([double]$windowRect.y + 120, [double]$composerRect.y - 220)) -and
+              [double]$rect.y -lt ([double]$windowRect.y + [double]$windowRect.height - 35)) {
+            $attachmentRows += $candidate
+          }
+        }
+        $attachmentRows = @($attachmentRows | Sort-Object { $_.Rect.x }, { $_.Rect.y })
+        $attachmentSignature = ($attachmentRows | ForEach-Object {
+          '{0},{1},{2},{3}' -f [int]$_.Rect.x,[int]$_.Rect.y,[int]$_.Rect.width,[int]$_.Rect.height
+        }) -join '|'
+        if ($attachmentSignature -eq $lastAttachmentSignature) {
+          $composerAttachments = @($lastComposerAttachments)
+        } else {
+          $captured = @()
+          for ($i = 0; $i -lt $attachmentRows.Count; $i++) {
+            $row = $attachmentRows[$i]
+            $name = Get-AttachmentLabel $row.Element ($i + 1)
+            $dataUrl = Get-ElementPreviewDataUrl ([IntPtr]$process.MainWindowHandle) $windowRect $row.Rect
+            $captured += [ordered]@{
+              id = "desktop-$attachmentSignature-$i"
+              name = $name
+              type = 'image/png'
+              dataUrl = $dataUrl
+              origin = 'desktop'
+            }
+          }
+          $composerAttachments = @($captured)
+          $lastAttachmentSignature = $attachmentSignature
+          $lastComposerAttachments = @($captured)
+        }
+      }
       $composerText = ''
       if ($composerCandidates.Count) {
         try {
@@ -259,13 +376,14 @@ while ($true) {
         visibleAssistantTexts = @($visibleAssistantTexts)
         composerRect = $composerRect
         composerText = $composerText
+        composerAttachments = @($composerAttachments)
         composerDiagnostics = @($composerDiagnostics)
         desktopRunning = $desktopRunning
         updatedAt = $now
       })
       if ($Once) { break }
     } catch {
-      Write-Snapshot ([ordered]@{ ok = $false; available = $false; currentTitle = ''; pinnedTitles = @(); updatedAt = $now; reason = $_.Exception.Message })
+      Write-Snapshot ([ordered]@{ ok = $false; available = $false; currentTitle = ''; pinnedTitles = @(); updatedAt = $now; reason = $_.Exception.Message; errorLocation = [string]$_.InvocationInfo.PositionMessage; errorStack = [string]$_.ScriptStackTrace })
       if ($Once) { break }
     }
   Start-Sleep -Milliseconds $IntervalMs

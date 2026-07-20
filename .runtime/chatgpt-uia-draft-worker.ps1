@@ -228,6 +228,250 @@ function Normalize-ComposerText([string]$value) {
   return $normalized -replace "`r`n", "`n"
 }
 
+function Find-ElementByNames($root, [string[]]$names) {
+  foreach ($name in $names) {
+    try {
+      $condition = [Windows.Automation.PropertyCondition]::new(
+        [Windows.Automation.AutomationElement]::NameProperty,
+        $name
+      )
+      $element = $root.FindFirst([Windows.Automation.TreeScope]::Descendants, $condition)
+      if ($element) { return $element }
+    } catch {}
+  }
+  return $null
+}
+
+function Invoke-Element($element) {
+  if (-not $element) { return $false }
+  try {
+    $invoke = $null
+    if ($element.TryGetCurrentPattern([Windows.Automation.InvokePattern]::Pattern, [ref]$invoke)) {
+      ([Windows.Automation.InvokePattern]$invoke).Invoke()
+      return $true
+    }
+  } catch {}
+  try {
+    $rect = $element.Current.BoundingRectangle
+    [CodexMobileLinkDraftWorker]::SetCursorPos([int]($rect.X + $rect.Width / 2), [int]($rect.Y + $rect.Height / 2)) | Out-Null
+    [CodexMobileLinkDraftWorker]::ClickLeft()
+    return $true
+  } catch {}
+  return $false
+}
+
+function Get-ComposerAttachmentCount($watcherState) {
+  try {
+    $rect = $watcherState.composerRect
+    $root = [Windows.Automation.AutomationElement]::FromHandle([IntPtr]([int64]$watcherState.windowHandle))
+    $count = 0
+    # Codex exposes the thumbnail as “用户附件” in Chinese builds and
+    # “User attachment” in English builds.  The surrounding attachment
+    # surface is a Button, so count either localized Image name in the same
+    # composer band and de-duplicate by its bounds.
+    $allImages = $root.FindAll(
+      [Windows.Automation.TreeScope]::Descendants,
+      [Windows.Automation.PropertyCondition]::new(
+        [Windows.Automation.AutomationElement]::ControlTypeProperty,
+        [Windows.Automation.ControlType]::Image
+      )
+    )
+    $seen = @{}
+    for ($i = 0; $i -lt $allImages.Count; $i++) {
+      $image = $allImages.Item($i)
+      $name = ([string]$image.Current.Name).Trim()
+      if ($name -notmatch '^(?:用户附件|User attachment)$') { continue }
+      $candidate = $image.Current.BoundingRectangle
+      if ($candidate.Width -ge 36 -and $candidate.Height -ge 36 -and
+          $candidate.X -ge ([double]$rect.x - 12) -and $candidate.X -lt ([double]$rect.x + [double]$rect.width) -and
+          $candidate.Y -ge ([double]$rect.y - 240)) {
+        $key = '{0}:{1}:{2}:{3}' -f [int]$candidate.X,[int]$candidate.Y,[int]$candidate.Width,[int]$candidate.Height
+        if (-not $seen.ContainsKey($key)) { $seen[$key] = $true; $count++ }
+      }
+    }
+    $removeCount = 0
+    $buttons = $root.FindAll(
+      [Windows.Automation.TreeScope]::Descendants,
+      [Windows.Automation.PropertyCondition]::new(
+        [Windows.Automation.AutomationElement]::ControlTypeProperty,
+        [Windows.Automation.ControlType]::Button
+      )
+    )
+    for ($i = 0; $i -lt $buttons.Count; $i++) {
+      $button = $buttons.Item($i)
+      $name = ([string]$button.Current.Name).Trim()
+      $candidate = $button.Current.BoundingRectangle
+      if ($name -match '^(?i:remove|delete|移除|删除)' -and
+          $candidate.X -ge ([double]$rect.x - 20) -and $candidate.X -le ([double]$rect.x + [double]$rect.width + 20) -and
+          $candidate.Y -ge ([double]$rect.y - 240)) { $removeCount++ }
+    }
+    return [Math]::Max($count, $removeCount)
+  } catch { return 0 }
+}
+
+function Remove-ComposerAttachments($watcherState) {
+  try {
+    $rect = $watcherState.composerRect
+    $root = [Windows.Automation.AutomationElement]::FromHandle([IntPtr]([int64]$watcherState.windowHandle))
+    for ($pass = 0; $pass -lt 24; $pass++) {
+      $buttons = $root.FindAll(
+        [Windows.Automation.TreeScope]::Descendants,
+        [Windows.Automation.PropertyCondition]::new(
+          [Windows.Automation.AutomationElement]::ControlTypeProperty,
+          [Windows.Automation.ControlType]::Button
+        )
+      )
+      $remove = $null
+      for ($i = 0; $i -lt $buttons.Count; $i++) {
+        $button = $buttons.Item($i)
+        $name = ([string]$button.Current.Name).Trim()
+        $candidate = $button.Current.BoundingRectangle
+        if ($name -notmatch '^(?i:remove|delete|移除|删除)') { continue }
+        if ($candidate.X -lt ([double]$rect.x - 20) -or $candidate.X -gt ([double]$rect.x + [double]$rect.width + 20)) { continue }
+        if ($candidate.Y -lt ([double]$rect.y - 240)) { continue }
+        $remove = $button
+        break
+      }
+      if (-not $remove) { break }
+      [void](Invoke-Element $remove)
+      Start-Sleep -Milliseconds 120
+      $root = [Windows.Automation.AutomationElement]::FromHandle([IntPtr]([int64]$watcherState.windowHandle))
+    }
+  } catch {}
+}
+
+function Find-NativeFileDialog([int]$timeoutMs = 5000) {
+  $deadline = [DateTimeOffset]::Now.AddMilliseconds($timeoutMs)
+  do {
+    try {
+      $windows = [Windows.Automation.AutomationElement]::RootElement.FindAll(
+        [Windows.Automation.TreeScope]::Children,
+        [Windows.Automation.Condition]::TrueCondition
+      )
+      for ($i = 0; $i -lt $windows.Count; $i++) {
+        $window = $windows.Item($i)
+        $className = [string]$window.Current.ClassName
+        $name = [string]$window.Current.Name
+        if ($className -eq '#32770' -or $name -match '^(?:Open|打开|选择文件|Select Files?)$') { return $window }
+      }
+    } catch {}
+    Start-Sleep -Milliseconds 100
+  } while ([DateTimeOffset]::Now -lt $deadline)
+  return $null
+}
+
+function Add-ComposerAttachmentsViaPicker($watcherState, [string[]]$paths) {
+  $validPaths = @($paths | Where-Object { $_ -and (Test-Path -LiteralPath $_) })
+  if (-not $validPaths.Count) { return }
+  $windowHandle = [IntPtr]([int64]$watcherState.windowHandle)
+  $root = [Windows.Automation.AutomationElement]::FromHandle($windowHandle)
+  $addFilesName = [string]::Concat([char]28155,[char]21152,[char]25991,[char]20214,[char]31561,[char]20869,[char]23481)
+  $filesAndFoldersName = [string]::Concat([char]25991,[char]20214,[char]21644,[char]25991,[char]20214,[char]22841)
+  $plus = Find-ElementByNames $root @($addFilesName, 'Add files and more')
+  if (-not $plus) { throw 'attachment_button_unavailable' }
+  $expanded = $false
+  try {
+    $pattern = $null
+    if ($plus.TryGetCurrentPattern([Windows.Automation.ExpandCollapsePattern]::Pattern, [ref]$pattern)) {
+      ([Windows.Automation.ExpandCollapsePattern]$pattern).Expand()
+      $expanded = $true
+    }
+  } catch {}
+  if (-not $expanded) { [void](Invoke-Element $plus) }
+  $menuItem = $null
+  for ($attempt = 0; $attempt -lt 15 -and -not $menuItem; $attempt++) {
+    Start-Sleep -Milliseconds 80
+    $root = [Windows.Automation.AutomationElement]::FromHandle($windowHandle)
+    $menuItem = Find-ElementByNames $root @($filesAndFoldersName, 'Files and folders')
+  }
+  if (-not $menuItem) { throw 'attachment_menu_unavailable' }
+  # Chromium only opens a file chooser for a trusted user gesture. UIA's
+  # InvokePattern changes the visual menu state but Electron rejects it as a
+  # synthetic activation, so click the visible menu row with a real mouse
+  # down/up pair while the Codex window is foreground.
+  try {
+    $menuRect = $menuItem.Current.BoundingRectangle
+    [void][CodexMobileLinkDraftWorker]::SetForegroundWindow($windowHandle)
+    [void][CodexMobileLinkDraftWorker]::BringWindowToTop($windowHandle)
+    [void][CodexMobileLinkDraftWorker]::SetCursorPos(
+      [int]($menuRect.X + $menuRect.Width / 2),
+      [int]($menuRect.Y + $menuRect.Height / 2)
+    )
+    [CodexMobileLinkDraftWorker]::ClickLeft()
+  } catch { throw 'attachment_menu_invoke_failed' }
+  $dialog = Find-NativeFileDialog 6000
+  if (-not $dialog) { throw 'attachment_picker_unavailable' }
+  $edit = $null
+  try {
+    # Windows 11's Electron file chooser exposes the filename field as a
+    # Pane (class Edit, AutomationId 1148), not ControlType.Edit.  Searching
+    # by ControlType therefore finds the search box and silently types into
+    # the wrong field.  Match the native class/id first and only use a
+    # lower-dialog class fallback.
+    $allControls = $dialog.FindAll(
+      [Windows.Automation.TreeScope]::Descendants,
+      [Windows.Automation.Condition]::TrueCondition
+    )
+    for ($i = 0; $i -lt $allControls.Count; $i++) {
+      $candidate = $allControls.Item($i)
+      if ([string]$candidate.Current.AutomationId -eq '1148' -and
+          [string]$candidate.Current.ClassName -eq 'Edit') {
+        $edit = $candidate
+        break
+      }
+    }
+    if (-not $edit) {
+      for ($i = 0; $i -lt $allControls.Count; $i++) {
+        $candidate = $allControls.Item($i)
+        $bounds = $candidate.Current.BoundingRectangle
+        if ([string]$candidate.Current.ClassName -eq 'Edit' -and
+            $bounds.Y -gt 430 -and $bounds.Width -gt 180) {
+          $edit = $candidate
+          break
+        }
+      }
+    }
+  } catch {}
+  if (-not $edit) { throw 'attachment_picker_filename_unavailable' }
+  $quoted = ($validPaths | ForEach-Object { '"' + ([string]$_).Replace('"', '') + '"' }) -join ' '
+  # The native Edit pane may not expose ValuePattern.  Focus + Unicode input
+  # works for both the Pane proxy and a real Edit control.
+  try { $edit.SetFocus() } catch {
+    $editRect = $edit.Current.BoundingRectangle
+    [void][CodexMobileLinkDraftWorker]::SetCursorPos(
+      [int]($editRect.X + [Math]::Max(4, $editRect.Width - 12)),
+      [int]($editRect.Y + [Math]::Max(4, $editRect.Height / 2))
+    )
+    [CodexMobileLinkDraftWorker]::ClickLeft()
+  }
+  Start-Sleep -Milliseconds 80
+  $shell.SendKeys('^a')
+  [CodexMobileLinkDraftWorker]::SendUnicodeText($quoted)
+  Start-Sleep -Milliseconds 80
+  $open = $null
+  try {
+    $allControls = $dialog.FindAll(
+      [Windows.Automation.TreeScope]::Descendants,
+      [Windows.Automation.Condition]::TrueCondition
+    )
+    for ($i = 0; $i -lt $allControls.Count; $i++) {
+      $candidate = $allControls.Item($i)
+      if ([string]$candidate.Current.AutomationId -eq '1' -and
+          [string]$candidate.Current.ClassName -eq 'Button') {
+        $open = $candidate
+        break
+      }
+    }
+  } catch {}
+  if ($open) { [void](Invoke-Element $open) } else { $shell.SendKeys('{ENTER}') }
+  $deadline = [DateTimeOffset]::Now.AddSeconds(7)
+  do {
+    Start-Sleep -Milliseconds 140
+    if ((Get-ComposerAttachmentCount $watcherState) -ge $validPaths.Count) { return }
+  } while ([DateTimeOffset]::Now -lt $deadline)
+  throw 'attachment_not_observed'
+}
+
 $shell = New-Object -ComObject WScript.Shell
 $lastCommandId = ''
 $lastAppliedThreadId = ''
@@ -236,6 +480,8 @@ $lastError = ''
 $cachedComposerElement = $null
 $cachedComposerWindowHandle = 0
 $lastObservedText = ''
+$lastObservedAttachmentCount = 0
+$lastAppliedAttachmentSignature = ''
 $lastObservedAt = ''
 $nextObservationAt = [DateTimeOffset]::MinValue
 
@@ -247,12 +493,16 @@ while ($true) {
     $lastError = ''
     try {
       $age = [DateTimeOffset]::Now - [DateTimeOffset]::Parse([string]$command.createdAt)
-      if ($age.TotalSeconds -gt 10) { throw 'expired_command' }
+      if ($age.TotalSeconds -gt 30) { throw 'expired_command' }
       if ([int64]$command.windowHandle -ne [int64]$watcher.windowHandle) { throw 'window_changed' }
       $rect = $watcher.composerRect
       if (-not $rect -or [double]$rect.width -lt 300 -or [double]$rect.height -lt 30) { throw 'composer_unavailable' }
       $windowHandle = [IntPtr]([int64]$watcher.windowHandle)
       $text = ([string]$command.text) -replace "`r`n", "`n"
+      $attachmentPaths = @($command.attachmentPaths | ForEach-Object { [string]$_ } | Where-Object { $_ })
+      $attachmentSignature = [string]$command.attachmentSignature
+      $preserveExistingAttachmentCount = [Math]::Max(0, [int]$command.preserveExistingAttachmentCount)
+      $desiredAttachmentCount = $attachmentPaths.Count + $preserveExistingAttachmentCount
       # A Chromium contenteditable element may keep a readable UIA proxy after
       # React replaces the real DOM node. Such a proxy still exposes bounds
       # and TextPattern but silently ignores focus/paste. Always reacquire the
@@ -273,7 +523,14 @@ while ($true) {
         [void][CodexMobileLinkDraftWorker]::ShowWindow($windowHandle, 9)
         [void][CodexMobileLinkDraftWorker]::SetForegroundWindow($windowHandle)
         [void][CodexMobileLinkDraftWorker]::BringWindowToTop($windowHandle)
-        $composerElement.SetFocus()
+        try { $composerElement.SetFocus() } catch {
+          $composerRectNow = $composerElement.Current.BoundingRectangle
+          [void][CodexMobileLinkDraftWorker]::SetCursorPos(
+            [int]($composerRectNow.X + [Math]::Max(8, $composerRectNow.Width / 2)),
+            [int]($composerRectNow.Y + [Math]::Max(8, $composerRectNow.Height / 2))
+          )
+          [CodexMobileLinkDraftWorker]::ClickLeft()
+        }
         # Send keystrokes to the focused Chromium contenteditable. Posting
         # Backspace to the top-level Electron window can be ignored, especially
         # when the requested draft is empty. Ctrl+A + Backspace clears both a
@@ -287,6 +544,16 @@ while ($true) {
           if (-not (Set-ClipboardText $text)) { throw 'clipboard_unavailable' }
           $shell.SendKeys('^v')
           Start-Sleep -Milliseconds 90
+        }
+        $currentAttachmentCount = Get-ComposerAttachmentCount $watcher
+        if ($attachmentSignature -ne $lastAppliedAttachmentSignature -or $currentAttachmentCount -ne $desiredAttachmentCount) {
+          if ($preserveExistingAttachmentCount -eq 0 -or $currentAttachmentCount -gt $desiredAttachmentCount) {
+            Remove-ComposerAttachments $watcher
+            $currentAttachmentCount = 0
+          }
+          if ($attachmentPaths.Count -and $currentAttachmentCount -lt $desiredAttachmentCount) {
+            Add-ComposerAttachmentsViaPicker $watcher $attachmentPaths
+          }
         }
       } finally {
         Restore-ClipboardData $clipboardData $clipboardCaptured
@@ -312,8 +579,11 @@ while ($true) {
         if ($observed -eq $text.Trim()) { break }
       } while ([DateTimeOffset]::Now -lt $confirmDeadline)
       if ($observed -ne $text.Trim()) { throw 'draft_not_observed' }
+      if ((Get-ComposerAttachmentCount $watcher) -ne $desiredAttachmentCount) { throw 'attachment_count_not_observed' }
+      $lastObservedAttachmentCount = $desiredAttachmentCount
       $lastAppliedThreadId = [string]$command.threadId
       $lastAppliedCommandId = [string]$command.id
+      $lastAppliedAttachmentSignature = $attachmentSignature
       $lastObservedText = $observed
       $lastObservedAt = [DateTimeOffset]::UtcNow.ToString('o')
       try { Remove-Item -LiteralPath $CommandFile -Force } catch {}
@@ -328,6 +598,7 @@ while ($true) {
       $observerElement = Get-CachedComposerElement $watcher
       if ($observerElement) {
         $lastObservedText = Normalize-ComposerText ([string](Get-ComposerElementText $observerElement))
+        $lastObservedAttachmentCount = Get-ComposerAttachmentCount $watcher
         $lastObservedAt = [DateTimeOffset]::UtcNow.ToString('o')
       }
     } catch {
@@ -345,6 +616,8 @@ while ($true) {
       processedCommandId = $lastCommandId
       error = $lastError
       composerText = $lastObservedText
+      composerAttachmentCount = $lastObservedAttachmentCount
+      composerAttachmentSignature = $lastAppliedAttachmentSignature
       composerObservedAt = $lastObservedAt
       updatedAt = [DateTimeOffset]::UtcNow.ToString('o')
     })

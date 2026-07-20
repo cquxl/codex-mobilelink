@@ -7,6 +7,7 @@ $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName UIAutomationClient
 Add-Type -AssemblyName UIAutomationTypes
 Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
 Add-Type @'
 using System;
 using System.Runtime.InteropServices;
@@ -24,6 +25,7 @@ public static class CodexMobileLinkUiaSend {
   [DllImport("kernel32.dll")] public static extern uint GetCurrentThreadId();
   [DllImport("user32.dll")] public static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach);
   [DllImport("user32.dll")] public static extern bool SetCursorPos(int X, int Y);
+  [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint flags);
   [DllImport("user32.dll", SetLastError = true)] public static extern uint SendInput(uint count, INPUT[] inputs, int size);
   public static bool ClickLeft() {
     var inputs = new INPUT[2];
@@ -40,6 +42,9 @@ public static class CodexMobileLinkUiaSend {
       inputs[i].input.mouse.flags = 0x0800;
     }
     return SendInput((uint)inputs.Length, inputs, Marshal.SizeOf(typeof(INPUT))) == inputs.Length;
+  }
+  public static bool SetTopMost(IntPtr hWnd, bool topMost) {
+    return SetWindowPos(hWnd, topMost ? new IntPtr(-1) : new IntPtr(-2), 0, 0, 0, 0, 0x0001 | 0x0002);
   }
 }
 '@
@@ -215,8 +220,9 @@ $payload = [IO.File]::ReadAllText($PayloadFile, [Text.UTF8Encoding]::new($false)
 $title = [string]$payload.title
 $text = [string]$payload.text
 $draftOnly = [bool]$payload.draftOnly
+$preserveExistingAttachments = [bool]$payload.preserveExistingAttachments
 $attachmentPaths = @($payload.attachmentPaths | ForEach-Object { [string]$_ } | Where-Object { $_ })
-$key = if ((Normalize-Text $text)) { $text } elseif ($attachmentPaths.Count) { [IO.Path]::GetFileName($attachmentPaths[0]) } else { '' }
+$key = if ((Normalize-Text $text)) { $text } elseif ($attachmentPaths.Count) { [IO.Path]::GetFileName($attachmentPaths[0]) } elseif ($preserveExistingAttachments) { 'desktop-attachment' } else { '' }
 if (-not $draftOnly -and -not (Normalize-Text $key)) { throw 'Nothing to send' }
 
 # Prefer a coordinate-focused keyboard send. The current ChatGPT/Codex
@@ -250,7 +256,111 @@ for ($activationAttempt = 0; $activationAttempt -lt 5; $activationAttempt++) {
   Start-Sleep -Milliseconds 140
   if ([CodexMobileLinkUiaSend]::GetForegroundWindow() -eq $fastWindow.Handle) { break }
 }
+
+function Test-ImagePath([string]$path) {
+  return [IO.Path]::GetExtension([string]$path).ToLowerInvariant() -match '^\.(?:png|jpe?g|gif|bmp|webp|tiff?)$'
+}
+
+function Set-ClipboardImageWithRetry([string]$path) {
+  if (-not (Test-Path -LiteralPath $path)) { return $false }
+  $source = $null
+  $copy = $null
+  $pngStream = $null
+  try {
+    $source = [Drawing.Image]::FromFile($path)
+    $copy = [Drawing.Bitmap]::new($source)
+    $pngStream = [IO.MemoryStream]::new()
+    $copy.Save($pngStream, [Drawing.Imaging.ImageFormat]::Png)
+    $pngStream.Position = 0
+    for ($i = 0; $i -lt 8; $i++) {
+      try {
+        $data = [Windows.Forms.DataObject]::new()
+        $data.SetData([Windows.Forms.DataFormats]::Bitmap, $true, $copy)
+        $data.SetData('PNG', $false, $pngStream)
+        [Windows.Forms.Clipboard]::SetDataObject($data, $true)
+        return $true
+      } catch {
+        Start-Sleep -Milliseconds 80
+      }
+    }
+    throw 'Unable to set clipboard image'
+  } finally {
+    if ($pngStream) { $pngStream.Dispose() }
+    if ($copy) { $copy.Dispose() }
+    if ($source) { $source.Dispose() }
+  }
+}
+
+function Get-VisibleComposerImageAttachmentCount($root, [double]$composerY) {
+  $count = 0
+  try {
+    $windowRect = $root.Current.BoundingRectangle
+    $condition = New-Object Windows.Automation.AndCondition(
+      (New-Object Windows.Automation.PropertyCondition(
+        [Windows.Automation.AutomationElement]::ControlTypeProperty,
+        [Windows.Automation.ControlType]::Image
+      )),
+      (New-Object Windows.Automation.PropertyCondition(
+        [Windows.Automation.AutomationElement]::NameProperty,
+        '用户附件'
+      ))
+    )
+    $items = $root.FindAll([Windows.Automation.TreeScope]::Descendants, $condition)
+    for ($i = 0; $i -lt $items.Count; $i++) {
+      try {
+        $rect = $items.Item($i).Current.BoundingRectangle
+        if ($rect.Width -lt 36 -or $rect.Height -lt 36) { continue }
+        if ($rect.X -lt ($windowRect.X + 220) -or $rect.Right -gt ($windowRect.Right + 4)) { continue }
+        if ($rect.Y -lt [Math]::Max(($windowRect.Y + 120), ($composerY - 360))) { continue }
+        if ($rect.Bottom -gt ($windowRect.Bottom - 35)) { continue }
+        $count++
+      } catch {}
+    }
+  } catch {}
+  return $count
+}
+
+function Paste-AttachmentsWithConfirmation($shell, [string[]]$paths, [double]$composerY) {
+  if (-not $paths -or $paths.Count -eq 0) { return 0 }
+  $window = Get-CodexWindow
+  $confirmed = 0
+  $nonImages = @()
+  foreach ($path in $paths) {
+    if (-not (Test-Path -LiteralPath $path)) { continue }
+    if (-not (Test-ImagePath $path)) {
+      $nonImages += $path
+      continue
+    }
+    $before = Get-VisibleComposerImageAttachmentCount $window.Root $composerY
+    if (-not (Set-ClipboardImageWithRetry $path)) { throw "Unable to load image attachment: $path" }
+    if ([CodexMobileLinkUiaSend]::GetForegroundWindow() -ne $window.Handle) {
+      throw 'Codex desktop lost focus before the image attachment could be pasted'
+    }
+    $shell.SendKeys('^v')
+    $added = $false
+    for ($attempt = 0; $attempt -lt 12; $attempt++) {
+      Start-Sleep -Milliseconds 120
+      try { $window = Get-CodexWindow } catch {}
+      if ((Get-VisibleComposerImageAttachmentCount $window.Root $composerY) -gt $before) {
+        $added = $true
+        $confirmed++
+        break
+      }
+    }
+    if (-not $added) { throw "Codex desktop did not accept image attachment: $([IO.Path]::GetFileName($path))" }
+  }
+  if ($nonImages.Count) {
+    if (-not (Set-ClipboardFilesWithRetry $nonImages)) { throw 'Unable to load file attachments' }
+    $shell.SendKeys('^v')
+    Start-Sleep -Milliseconds 700
+    # Chromium does not consistently expose non-image attachment chips through
+    # UIA. Keep the legacy paste available, but never count it as a confirmed
+    # image attachment.
+  }
+  return $confirmed
+}
 if ([CodexMobileLinkUiaSend]::GetForegroundWindow() -ne $fastWindow.Handle) { throw 'Unable to activate the Codex desktop window' }
+[CodexMobileLinkUiaSend]::SetTopMost($fastWindow.Handle, $true) | Out-Null
 
 $composerX = [int]($fastRect.X + [Math]::Max(360, $fastRect.Width * 0.62))
 $composerX = [Math]::Min($composerX, [int]($fastRect.Right - 110))
@@ -286,9 +396,8 @@ try {
   Start-Sleep -Milliseconds 70
   $fastShell.SendKeys('{BACKSPACE}')
   Start-Sleep -Milliseconds 100
-  if ($attachmentPaths.Count -and (Set-ClipboardFilesWithRetry $attachmentPaths)) {
-    $fastShell.SendKeys('^v')
-    Start-Sleep -Milliseconds 650
+  if ($attachmentPaths.Count) {
+    [void](Paste-AttachmentsWithConfirmation $fastShell $attachmentPaths $composerY)
   }
   if ($text) {
     Set-ClipboardTextWithRetry $text
@@ -325,6 +434,7 @@ try {
     Start-Sleep -Milliseconds 120
   }
 } finally {
+  [CodexMobileLinkUiaSend]::SetTopMost($fastWindow.Handle, $false) | Out-Null
   if ($fastClipboard) {
     try { [Windows.Forms.Clipboard]::SetDataObject($fastClipboard, $true) } catch {}
   }
@@ -437,9 +547,8 @@ try {
   }
   if (-not $composerCleared) { throw 'Unable to clear the target Codex composer safely' }
 
-  if ($attachmentPaths.Count -and (Set-ClipboardFilesWithRetry $attachmentPaths)) {
-    $shell.SendKeys('^v')
-    Start-Sleep -Milliseconds 700
+  if ($attachmentPaths.Count) {
+    [void](Paste-AttachmentsWithConfirmation $shell $attachmentPaths $composer.Rect.Y)
   }
   if ($text) {
     Set-ClipboardTextWithRetry $text
