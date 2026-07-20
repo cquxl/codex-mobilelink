@@ -1,0 +1,110 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="600" viewBox="0 0 1200 600" role="img" aria-labelledby="title desc">
+  <title id="title">Codex MobileLink 多设备部署架构</title>
+  <desc id="desc">一部手机通过安全连接管理笔记本和实验室台式机，每台电脑拥有独立桥接服务、访问令牌和会话空间。</desc>
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#0C1020"/>
+      <stop offset="1" stop-color="#17132B"/>
+    </linearGradient>
+    <linearGradient id="brand" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#62A7FF"/>
+      <stop offset="0.52" stop-color="#6D5BF6"/>
+      <stop offset="1" stop-color="#A95BEF"/>
+    </linearGradient>
+    <linearGradient id="warm" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#FFB55F"/>
+      <stop offset="1" stop-color="#F17B4E"/>
+    </linearGradient>
+    <filter id="shadow" x="-20%" y="-20%" width="140%" height="140%">
+      <feDropShadow dx="0" dy="14" stdDeviation="18" flood-color="#000000" flood-opacity="0.35"/>
+    </filter>
+    <marker id="arrow" markerWidth="10" markerHeight="10" refX="8" refY="5" orient="auto-start-reverse">
+      <path d="M1 1L9 5L1 9" fill="none" stroke="#8E89FF" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+  </defs>
+
+  <rect width="1200" height="600" rx="28" fill="url(#bg)"/>
+  <circle cx="1040" cy="72" r="170" fill="#6D5BF6" opacity="0.07"/>
+  <circle cx="120" cy="540" r="200" fill="#F69A52" opacity="0.05"/>
+
+  <text x="600" y="58" fill="#FFFFFF" font-family="Microsoft YaHei, Noto Sans SC, sans-serif" font-size="26" font-weight="700" text-anchor="middle">一部手机 · 多台 Codex 电脑</text>
+  <text x="600" y="88" fill="#9CA4C5" font-family="Microsoft YaHei, Noto Sans SC, sans-serif" font-size="15" text-anchor="middle">每台电脑独立部署、独立认证；选中哪台，就与哪台实时同步</text>
+
+  <path d="M500 292 C440 292 424 294 364 294" fill="none" stroke="#7771E8" stroke-width="3" stroke-dasharray="8 9" marker-start="url(#arrow)" marker-end="url(#arrow)"/>
+  <path d="M700 292 C760 292 776 294 836 294" fill="none" stroke="#7771E8" stroke-width="3" stroke-dasharray="8 9" marker-start="url(#arrow)" marker-end="url(#arrow)"/>
+  <rect x="385" y="256" width="130" height="28" rx="14" fill="#25234A"/>
+  <text x="450" y="275" fill="#C9C6FF" font-family="Microsoft YaHei, Noto Sans SC, sans-serif" font-size="12" text-anchor="middle">安全连接</text>
+  <rect x="685" y="256" width="130" height="28" rx="14" fill="#25234A"/>
+  <text x="750" y="275" fill="#C9C6FF" font-family="Microsoft YaHei, Noto Sans SC, sans-serif" font-size="12" text-anchor="middle">安全连接</text>
+
+  <!-- Notebook -->
+  <g filter="url(#shadow)">
+    <rect x="62" y="142" width="302" height="330" rx="24" fill="#171C31" stroke="#323A5A"/>
+  </g>
+  <rect x="86" y="168" width="48" height="48" rx="14" fill="#1F3556"/>
+  <rect x="96" y="179" width="28" height="19" rx="3" fill="none" stroke="#73B3FF" stroke-width="2.4"/>
+  <path d="M91 202h38l5 7H86z" fill="#73B3FF" opacity="0.9"/>
+  <text x="150" y="187" fill="#FFFFFF" font-family="Microsoft YaHei, Noto Sans SC, sans-serif" font-size="20" font-weight="700">笔记本电脑</text>
+  <text x="150" y="211" fill="#8D96B8" font-family="Microsoft YaHei, Noto Sans SC, sans-serif" font-size="13">日常任务 · 移动办公</text>
+  <rect x="86" y="244" width="254" height="54" rx="14" fill="#111628"/>
+  <circle cx="108" cy="271" r="6" fill="#4FD8A0"/>
+  <text x="124" y="268" fill="#E5E8F7" font-family="Microsoft YaHei, Noto Sans SC, sans-serif" font-size="14" font-weight="600">本地桥接服务</text>
+  <text x="124" y="286" fill="#77809E" font-family="Microsoft YaHei, Noto Sans SC, sans-serif" font-size="11">Windows · localhost:8788</text>
+  <rect x="86" y="310" width="254" height="54" rx="14" fill="#111628"/>
+  <path d="M104 334a8 8 0 1 1 12 7v7h-16v-7a8 8 0 0 1 4-7zm4-5a4 4 0 0 0-4 4v3h8v-3a4 4 0 0 0-4-4z" fill="#F3A65B"/>
+  <text x="124" y="334" fill="#E5E8F7" font-family="Microsoft YaHei, Noto Sans SC, sans-serif" font-size="14" font-weight="600">独立访问令牌</text>
+  <text x="124" y="352" fill="#77809E" font-family="Microsoft YaHei, Noto Sans SC, sans-serif" font-size="11">仅保存在这台电脑</text>
+  <rect x="86" y="376" width="254" height="72" rx="14" fill="#111628"/>
+  <text x="104" y="400" fill="#E5E8F7" font-family="Microsoft YaHei, Noto Sans SC, sans-serif" font-size="14" font-weight="600">独立会话空间</text>
+  <text x="104" y="422" fill="#77809E" font-family="Microsoft YaHei, Noto Sans SC, sans-serif" font-size="11">session ID · 项目 · 历史 · 附件</text>
+  <rect x="104" y="431" width="76" height="4" rx="2" fill="url(#brand)"/>
+
+  <!-- Phone -->
+  <g filter="url(#shadow)">
+    <rect x="500" y="122" width="200" height="378" rx="40" fill="#0B0E18" stroke="#645CF2" stroke-width="2"/>
+  </g>
+  <rect x="516" y="143" width="168" height="336" rx="28" fill="#F6F7FC"/>
+  <rect x="566" y="132" width="68" height="7" rx="4" fill="#303449"/>
+  <circle cx="548" cy="185" r="11" fill="#DDE4F5"/>
+  <path d="M542 185h12M548 179v12" stroke="#625BF6" stroke-width="2" stroke-linecap="round"/>
+  <text x="566" y="190" fill="#202438" font-family="Microsoft YaHei, Noto Sans SC, sans-serif" font-size="14" font-weight="700">MobileLink</text>
+  <rect x="532" y="218" width="136" height="72" rx="17" fill="url(#brand)"/>
+  <text x="548" y="243" fill="#FFFFFF" font-family="Microsoft YaHei, Noto Sans SC, sans-serif" font-size="13" font-weight="700">当前设备</text>
+  <text x="548" y="267" fill="#FFFFFF" font-family="Microsoft YaHei, Noto Sans SC, sans-serif" font-size="16" font-weight="700">笔记本电脑</text>
+  <circle cx="651" cy="254" r="7" fill="#5AF0B3"/>
+  <rect x="532" y="302" width="136" height="54" rx="15" fill="#FFFFFF" stroke="#E3E6F1"/>
+  <circle cx="551" cy="329" r="6" fill="#5D93F5"/>
+  <text x="565" y="326" fill="#252A3D" font-family="Microsoft YaHei, Noto Sans SC, sans-serif" font-size="12" font-weight="700">切换 session</text>
+  <text x="565" y="342" fill="#8D93A8" font-family="Microsoft YaHei, Noto Sans SC, sans-serif" font-size="9">同名任务也能精确识别</text>
+  <rect x="532" y="367" width="136" height="54" rx="15" fill="#FFFFFF" stroke="#E3E6F1"/>
+  <circle cx="551" cy="394" r="6" fill="#F39B58"/>
+  <text x="565" y="391" fill="#252A3D" font-family="Microsoft YaHei, Noto Sans SC, sans-serif" font-size="12" font-weight="700">消息与草稿</text>
+  <text x="565" y="407" fill="#8D93A8" font-family="Microsoft YaHei, Noto Sans SC, sans-serif" font-size="9">双向同步 · 防重复</text>
+  <rect x="550" y="443" width="100" height="10" rx="5" fill="#DDE1EE"/>
+  <text x="600" y="531" fill="#FFFFFF" font-family="Microsoft YaHei, Noto Sans SC, sans-serif" font-size="17" font-weight="700" text-anchor="middle">手机 / 平板 / 浏览器</text>
+  <text x="600" y="556" fill="#8E96B7" font-family="Microsoft YaHei, Noto Sans SC, sans-serif" font-size="12" text-anchor="middle">统一入口，不集中复制会话数据</text>
+
+  <!-- Lab desktop -->
+  <g filter="url(#shadow)">
+    <rect x="836" y="142" width="302" height="330" rx="24" fill="#171C31" stroke="#323A5A"/>
+  </g>
+  <rect x="860" y="168" width="48" height="48" rx="14" fill="#392A34"/>
+  <rect x="869" y="177" width="30" height="23" rx="3" fill="none" stroke="#F3A65B" stroke-width="2.4"/>
+  <path d="M879 205h10M884 200v5" stroke="#F3A65B" stroke-width="2.4" stroke-linecap="round"/>
+  <text x="924" y="187" fill="#FFFFFF" font-family="Microsoft YaHei, Noto Sans SC, sans-serif" font-size="20" font-weight="700">实验室台式机</text>
+  <text x="924" y="211" fill="#8D96B8" font-family="Microsoft YaHei, Noto Sans SC, sans-serif" font-size="13">长任务 · 固定算力</text>
+  <rect x="860" y="244" width="254" height="54" rx="14" fill="#111628"/>
+  <circle cx="882" cy="271" r="6" fill="#4FD8A0"/>
+  <text x="898" y="268" fill="#E5E8F7" font-family="Microsoft YaHei, Noto Sans SC, sans-serif" font-size="14" font-weight="600">本地桥接服务</text>
+  <text x="898" y="286" fill="#77809E" font-family="Microsoft YaHei, Noto Sans SC, sans-serif" font-size="11">Windows · localhost:8788</text>
+  <rect x="860" y="310" width="254" height="54" rx="14" fill="#111628"/>
+  <path d="M878 334a8 8 0 1 1 12 7v7h-16v-7a8 8 0 0 1 4-7zm4-5a4 4 0 0 0-4 4v3h8v-3a4 4 0 0 0-4-4z" fill="#F3A65B"/>
+  <text x="898" y="334" fill="#E5E8F7" font-family="Microsoft YaHei, Noto Sans SC, sans-serif" font-size="14" font-weight="600">独立访问令牌</text>
+  <text x="898" y="352" fill="#77809E" font-family="Microsoft YaHei, Noto Sans SC, sans-serif" font-size="11">与笔记本凭据隔离</text>
+  <rect x="860" y="376" width="254" height="72" rx="14" fill="#111628"/>
+  <text x="878" y="400" fill="#E5E8F7" font-family="Microsoft YaHei, Noto Sans SC, sans-serif" font-size="14" font-weight="600">独立会话空间</text>
+  <text x="878" y="422" fill="#77809E" font-family="Microsoft YaHei, Noto Sans SC, sans-serif" font-size="11">session ID · 项目 · 历史 · 附件</text>
+  <rect x="878" y="431" width="76" height="4" rx="2" fill="url(#warm)"/>
+
+  <rect x="402" y="572" width="396" height="4" rx="2" fill="url(#brand)" opacity="0.8"/>
+</svg>

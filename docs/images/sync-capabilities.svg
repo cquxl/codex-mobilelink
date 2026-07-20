@@ -1,0 +1,59 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="420" viewBox="0 0 1200 420" role="img" aria-labelledby="title desc">
+  <title id="title">Codex MobileLink 核心同步能力</title>
+  <desc id="desc">展示 session ID 对齐、草稿消息双向同步、新建任务和重复发送保护四项核心能力。</desc>
+  <defs>
+    <linearGradient id="bg2" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#F8F9FD"/>
+      <stop offset="1" stop-color="#F0F2FA"/>
+    </linearGradient>
+    <linearGradient id="accent1" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#5FA8FF"/><stop offset="1" stop-color="#695DF5"/></linearGradient>
+    <linearGradient id="accent2" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#765DF5"/><stop offset="1" stop-color="#B15BE9"/></linearGradient>
+    <linearGradient id="accent3" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#FFA95D"/><stop offset="1" stop-color="#EF7453"/></linearGradient>
+    <linearGradient id="accent4" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#37CFA0"/><stop offset="1" stop-color="#2D9CA7"/></linearGradient>
+    <filter id="cardShadow" x="-20%" y="-20%" width="140%" height="150%"><feDropShadow dx="0" dy="10" stdDeviation="14" flood-color="#333B68" flood-opacity="0.10"/></filter>
+  </defs>
+  <rect width="1200" height="420" rx="28" fill="url(#bg2)"/>
+  <text x="600" y="58" fill="#20243A" font-family="Microsoft YaHei, Noto Sans SC, sans-serif" font-size="25" font-weight="700" text-anchor="middle">围绕真实桌面任务进行完整双向同步</text>
+  <text x="600" y="86" fill="#737A96" font-family="Microsoft YaHei, Noto Sans SC, sans-serif" font-size="14" text-anchor="middle">不靠标题猜测，不把多台电脑的数据混在一起</text>
+
+  <g filter="url(#cardShadow)"><rect x="46" y="120" width="258" height="248" rx="22" fill="#FFFFFF"/></g>
+  <rect x="70" y="146" width="52" height="52" rx="15" fill="url(#accent1)"/>
+  <circle cx="96" cy="172" r="12" fill="none" stroke="#FFFFFF" stroke-width="2.5"/>
+  <circle cx="96" cy="172" r="3" fill="#FFFFFF"/>
+  <path d="M96 153v7M96 184v7M77 172h7M108 172h7" stroke="#FFFFFF" stroke-width="2.5" stroke-linecap="round"/>
+  <text x="70" y="232" fill="#252A40" font-family="Microsoft YaHei, Noto Sans SC, sans-serif" font-size="19" font-weight="700">session ID 对齐</text>
+  <text x="70" y="265" fill="#747B96" font-family="Microsoft YaHei, Noto Sans SC, sans-serif" font-size="13">切换前后都验证不可变身份</text>
+  <text x="70" y="288" fill="#747B96" font-family="Microsoft YaHei, Noto Sans SC, sans-serif" font-size="13">同名任务不会进入错误窗口</text>
+  <rect x="70" y="322" width="104" height="26" rx="13" fill="#EEF5FF"/>
+  <text x="122" y="340" fill="#437BD2" font-family="Microsoft YaHei, Noto Sans SC, sans-serif" font-size="11" font-weight="700" text-anchor="middle">精确任务跟随</text>
+
+  <g filter="url(#cardShadow)"><rect x="329" y="120" width="258" height="248" rx="22" fill="#FFFFFF"/></g>
+  <rect x="353" y="146" width="52" height="52" rx="15" fill="url(#accent2)"/>
+  <path d="M365 160h28v19h-15l-8 7v-7h-5z" fill="none" stroke="#FFFFFF" stroke-width="2.4" stroke-linejoin="round"/>
+  <path d="M371 168h16M371 173h11" stroke="#FFFFFF" stroke-width="2" stroke-linecap="round"/>
+  <text x="353" y="232" fill="#252A40" font-family="Microsoft YaHei, Noto Sans SC, sans-serif" font-size="19" font-weight="700">草稿与消息同步</text>
+  <text x="353" y="265" fill="#747B96" font-family="Microsoft YaHei, Noto Sans SC, sans-serif" font-size="13">任一端输入、清空或发送</text>
+  <text x="353" y="288" fill="#747B96" font-family="Microsoft YaHei, Noto Sans SC, sans-serif" font-size="13">另一端低延迟跟随显示</text>
+  <rect x="353" y="322" width="104" height="26" rx="13" fill="#F3EEFF"/>
+  <text x="405" y="340" fill="#7655C8" font-family="Microsoft YaHei, Noto Sans SC, sans-serif" font-size="11" font-weight="700" text-anchor="middle">真正双向同步</text>
+
+  <g filter="url(#cardShadow)"><rect x="612" y="120" width="258" height="248" rx="22" fill="#FFFFFF"/></g>
+  <rect x="636" y="146" width="52" height="52" rx="15" fill="url(#accent3)"/>
+  <path d="M649 160h26v25h-26z" fill="none" stroke="#FFFFFF" stroke-width="2.4" stroke-linejoin="round"/>
+  <path d="M655 172h14M662 165v14" stroke="#FFFFFF" stroke-width="2.4" stroke-linecap="round"/>
+  <text x="636" y="232" fill="#252A40" font-family="Microsoft YaHei, Noto Sans SC, sans-serif" font-size="19" font-weight="700">两类新建任务</text>
+  <text x="636" y="265" fill="#747B96" font-family="Microsoft YaHei, Noto Sans SC, sans-serif" font-size="13">支持全局新任务</text>
+  <text x="636" y="288" fill="#747B96" font-family="Microsoft YaHei, Noto Sans SC, sans-serif" font-size="13">也支持指定项目内新任务</text>
+  <rect x="636" y="322" width="104" height="26" rx="13" fill="#FFF3E8"/>
+  <text x="688" y="340" fill="#C66D32" font-family="Microsoft YaHei, Noto Sans SC, sans-serif" font-size="11" font-weight="700" text-anchor="middle">首条消息直达</text>
+
+  <g filter="url(#cardShadow)"><rect x="895" y="120" width="258" height="248" rx="22" fill="#FFFFFF"/></g>
+  <rect x="919" y="146" width="52" height="52" rx="15" fill="url(#accent4)"/>
+  <path d="M945 158l13 6v10c0 9-6 15-13 18-7-3-13-9-13-18v-10z" fill="none" stroke="#FFFFFF" stroke-width="2.4" stroke-linejoin="round"/>
+  <path d="M939 174l4 4 8-9" fill="none" stroke="#FFFFFF" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="919" y="232" fill="#252A40" font-family="Microsoft YaHei, Noto Sans SC, sans-serif" font-size="19" font-weight="700">重复发送保护</text>
+  <text x="919" y="265" fill="#747B96" font-family="Microsoft YaHei, Noto Sans SC, sans-serif" font-size="13">连续点击、恢复与网络重试</text>
+  <text x="919" y="288" fill="#747B96" font-family="Microsoft YaHei, Noto Sans SC, sans-serif" font-size="13">不会重复提交同一条消息</text>
+  <rect x="919" y="322" width="104" height="26" rx="13" fill="#E8F8F3"/>
+  <text x="971" y="340" fill="#218B71" font-family="Microsoft YaHei, Noto Sans SC, sans-serif" font-size="11" font-weight="700" text-anchor="middle">三层幂等防护</text>
+</svg>
