@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="public/apple-touch-icon.png" width="112" height="112" alt="Codex MobileLink 图标">
+  <img src="docs/images/codex-mobilelink-logo.png" width="112" height="112" alt="Codex MobileLink 图标">
 </p>
 
 <h1 align="center">Codex MobileLink</h1>

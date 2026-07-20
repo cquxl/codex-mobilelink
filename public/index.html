@@ -4,17 +4,18 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1, minimum-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover, interactive-widget=overlays-content" />
   <meta name="theme-color" content="#ffffff" />
-  <meta name="application-name" content="Codex Mini Walker" />
-  <meta name="apple-mobile-web-app-title" content="Codex Mini Walker" />
+  <meta name="application-name" content="Codex MobileLink" />
+  <meta name="apple-mobile-web-app-title" content="Codex MobileLink" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="default" />
-  <link rel="manifest" href="manifest.webmanifest" />
-  <link rel="apple-touch-icon" sizes="180x180" href="icons/apple-touch-icon.png" />
-  <link rel="icon" type="image/png" sizes="512x512" href="icons/icon-512.png" />
-  <link rel="icon" type="image/png" sizes="192x192" href="icons/icon-192.png" />
-  <link rel="icon" type="image/png" sizes="32x32" href="favicon.png" />
-  <title>Codex mini</title>
+  <link rel="manifest" href="manifest.webmanifest?v=20260720" />
+  <link rel="apple-touch-icon" sizes="180x180" href="icons/apple-touch-icon.png?v=20260720" />
+  <link rel="icon" type="image/png" sizes="512x512" href="icons/icon-512.png?v=20260720" />
+  <link rel="icon" type="image/png" sizes="192x192" href="icons/icon-192.png?v=20260720" />
+  <link rel="icon" type="image/png" sizes="32x32" href="icons/icon-32.png?v=20260720" />
+  <link rel="shortcut icon" href="favicon.png?v=20260720" />
+  <title>Codex MobileLink</title>
   <style>
     :root {
       color-scheme: dark;
@@ -6068,13 +6069,13 @@
         const suffix = pendingNewThread.projectName && pendingNewThread.projectName !== '对话' ? ` · ${pendingNewThread.projectName}` : '';
         threadNameEl.textContent = `新线程${suffix}`;
         document.body.classList.remove('thread-current-pinned');
-        document.title = `新线程${suffix} · Codex mini`;
+        document.title = `新线程${suffix} · Codex MobileLink`;
         return;
       }
       const current = knownThreads.find(item => item.id === selectedThreadId);
       threadNameEl.textContent = current ? current.name : '选择线程';
       document.body.classList.toggle('thread-current-pinned', Boolean(current?.pinned));
-      document.title = current ? `${current.name} · Codex mini` : 'Codex mini';
+      document.title = current ? `${current.name} · Codex MobileLink` : 'Codex MobileLink';
     }
 
     function formatRelativeTime(value) {
