@@ -2898,6 +2898,16 @@
     let applyingDesktopDraft = false;
     let suppressDesktopDraftUntil = 0;
     let lastDraftPushText = null;
+    let composerLocalState = {
+      threadId: '',
+      revision: 0,
+      pushedRevision: 0,
+      lastEditAt: 0,
+      awaitingEchoKey: '',
+      awaitingEchoUntil: 0,
+    };
+    let composerClearGuardThreadId = '';
+    let composerClearGuardUntil = 0;
     let remoteNewThreadLock = null;
     let userThreadSwitchGeneration = 0;
     let appResumeRefreshTimer = null;
@@ -7061,6 +7071,47 @@
       return `${threadId}\u0000${text}\u0000${composerAttachmentSignature(attachments)}`;
     }
 
+    function composerDraftEchoKey(threadId, text, attachments = []) {
+      const attachmentKey = (attachments || []).map((item, index) => {
+        const dataUrl = String(item?.dataUrl || '');
+        return [
+          index,
+          String(item?.name || ''),
+          String(item?.type || ''),
+          dataUrl.length,
+          dataUrl.slice(-48),
+        ].join(':');
+      }).join('|');
+      return `${threadId}\u0000${String(text || '')}\u0000${attachmentKey}`;
+    }
+
+    function ensureComposerLocalState(threadId = selectedThreadId) {
+      const normalizedThreadId = String(threadId || '').trim();
+      if (composerLocalState.threadId !== normalizedThreadId) {
+        composerLocalState = {
+          threadId: normalizedThreadId,
+          revision: 0,
+          pushedRevision: 0,
+          lastEditAt: 0,
+          awaitingEchoKey: '',
+          awaitingEchoUntil: 0,
+        };
+      }
+      return composerLocalState;
+    }
+
+    function markComposerLocalMutation(threadId = selectedThreadId, options = {}) {
+      const state = ensureComposerLocalState(threadId);
+      state.revision += 1;
+      state.lastEditAt = Date.now();
+      if (options.clearAfterSend) {
+        composerClearGuardThreadId = state.threadId;
+        composerClearGuardUntil = Date.now() + 12000;
+      }
+      suppressDesktopDraftUntil = Math.max(suppressDesktopDraftUntil, Date.now() + 1600);
+      return state.revision;
+    }
+
     function normalizeDesktopComposerAttachments(items = []) {
       if (!Array.isArray(items)) return [];
       return items.slice(0, 20).map((item, index) => ({
@@ -7073,15 +7124,54 @@
     }
 
     function applyDesktopComposerDraft(threadId, value, attachments) {
-      if (!threadId || threadId !== selectedThreadId || Date.now() < suppressDesktopDraftUntil) return;
+      const now = Date.now();
+      if (!threadId || threadId !== selectedThreadId || sendInFlight || now < suppressDesktopDraftUntil) return;
       const next = String(value || '');
+      const hasAttachmentSnapshot = Array.isArray(attachments);
+      const desktopItems = hasAttachmentSnapshot ? normalizeDesktopComposerAttachments(attachments) : pendingAttachments;
+      const incomingEchoKey = composerDraftEchoKey(threadId, next, desktopItems);
+      const state = ensureComposerLocalState(threadId);
+
+      // The mobile IME owns the composer while it is actively editing and
+      // until the corresponding draft write succeeds. This prevents an older
+      // desktop poll from moving the caret or restoring already-sent text.
+      if (
+        state.revision > state.pushedRevision
+        || draftPushInFlight
+        || (document.activeElement === textarea && now - state.lastEditAt < 1600)
+      ) return;
+
+      if (composerClearGuardThreadId === threadId) {
+        const desktopIsEmpty = !next && (!hasAttachmentSnapshot || desktopItems.length === 0);
+        if (desktopIsEmpty) {
+          composerClearGuardThreadId = '';
+          composerClearGuardUntil = 0;
+        } else if (now < composerClearGuardUntil) {
+          return;
+        } else {
+          composerClearGuardThreadId = '';
+          composerClearGuardUntil = 0;
+        }
+      }
+
+      if (state.awaitingEchoKey) {
+        if (incomingEchoKey === state.awaitingEchoKey) {
+          state.awaitingEchoKey = '';
+          state.awaitingEchoUntil = 0;
+        } else if (now < state.awaitingEchoUntil) {
+          return;
+        } else {
+          state.awaitingEchoKey = '';
+          state.awaitingEchoUntil = 0;
+        }
+      }
+
       applyingDesktopDraft = true;
       if (textarea.value !== next) {
         textarea.value = next;
         autosize();
       }
-      if (Array.isArray(attachments)) {
-        const desktopItems = normalizeDesktopComposerAttachments(attachments);
+      if (hasAttachmentSnapshot) {
         const merged = desktopItems.map((item, index) => {
           const current = pendingAttachments[index];
           // The desktop accessibility tree frequently exposes only a generic
@@ -7116,6 +7206,9 @@
       }));
       const attachmentSignature = composerAttachmentSignature(attachments);
       const draftKey = composerDraftPushKey(threadId, text, attachments);
+      const draftEchoKey = composerDraftEchoKey(threadId, text, attachments);
+      const state = ensureComposerLocalState(threadId);
+      const snapshotRevision = state.revision;
       const selectionStart = textarea.selectionStart;
       const selectionEnd = textarea.selectionEnd;
       if (lastDraftPushText === draftKey) return;
@@ -7136,7 +7229,13 @@
         });
         const data = await response.json().catch(() => ({}));
         if (!response.ok || !data.ok) throw new Error(data.message || '草稿同步失败');
-        if (threadId === selectedThreadId && composerDraftPushKey(threadId, textarea.value, pendingAttachments) === draftKey) lastDraftPushText = draftKey;
+        if (threadId === selectedThreadId && composerDraftPushKey(threadId, textarea.value, pendingAttachments) === draftKey) {
+          lastDraftPushText = draftKey;
+          const currentState = ensureComposerLocalState(threadId);
+          currentState.pushedRevision = Math.max(currentState.pushedRevision, snapshotRevision);
+          currentState.awaitingEchoKey = draftEchoKey;
+          currentState.awaitingEchoUntil = Date.now() + 6500;
+        }
       } catch (error) {
         console.warn('Codex mini web draft sync skipped:', error);
       } finally {
@@ -7160,6 +7259,7 @@
       autosize();
       if (applyingDesktopDraft) return;
       const now = Date.now();
+      markComposerLocalMutation(selectedThreadId);
       if (!draftPendingSince) draftPendingSince = now;
       // Send a quick trailing update, but also cap the wait while the user is
       // continuously typing so the desktop never waits for a long pause.
@@ -8637,6 +8737,7 @@
       const hasTextOverride = typeof options.text === 'string';
       const text = hasTextOverride ? options.text : textarea.value;
       const attachmentsToSend = hasTextOverride ? [] : [...pendingAttachments];
+      let clearedComposerThreadId = '';
       if (!text.trim() && !attachmentsToSend.length) return;
       if (sendInFlight) {
         setNotice('这条消息正在发送，请不要重复点击', 'ok');
@@ -8703,6 +8804,9 @@
       renderThreadMenu();
       updateComposerAction();
       if (!hasTextOverride) {
+        clearedComposerThreadId = selectedThreadId;
+        markComposerLocalMutation(selectedThreadId, { clearAfterSend: true });
+        lastDraftPushText = null;
         textarea.value = '';
         pendingAttachments = [];
         renderAttachmentTray();
@@ -8797,7 +8901,11 @@
         // Programmatic clearing does not emit an input event.  Push the empty
         // draft explicitly so the desktop composer clears at the same time as
         // the web composer after a send.
-        if (!hasTextOverride && selectedThreadId && !pendingNewThread) {
+        if (!hasTextOverride && clearedComposerThreadId && selectedThreadId === clearedComposerThreadId && !pendingNewThread) {
+          if (!textarea.value && !pendingAttachments.length) {
+            composerClearGuardThreadId = clearedComposerThreadId;
+            composerClearGuardUntil = Date.now() + 12000;
+          }
           draftPendingSince = Date.now();
           window.clearTimeout(draftPushTimer);
           draftPushTimer = window.setTimeout(pushWebComposerDraft, 0);
