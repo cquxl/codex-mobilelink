@@ -22,10 +22,18 @@ const CHATGPT_UIA_STATE_FILE = path.join(__dirname, '.runtime', 'chatgpt-uia-sta
 const CHATGPT_UIA_WATCHER_SCRIPT = path.join(__dirname, '.runtime', 'chatgpt-uia-watcher.ps1');
 const CHATGPT_UIA_SELECT_SCRIPT = path.join(__dirname, '.runtime', 'chatgpt-uia-select.ps1');
 const CHATGPT_UIA_SEND_SCRIPT = path.join(__dirname, '.runtime', 'chatgpt-uia-send.ps1');
+const CHATGPT_UIA_NEW_THREAD_SCRIPT = path.join(__dirname, '.runtime', 'chatgpt-uia-new-thread.ps1');
+const CHATGPT_UIA_DRAFT_WORKER_SCRIPT = path.join(__dirname, '.runtime', 'chatgpt-uia-draft-worker.ps1');
+const CHATGPT_UIA_DRAFT_COMMAND_FILE = path.join(__dirname, '.runtime', 'chatgpt-uia-draft-command.json');
+const CHATGPT_UIA_DRAFT_STATE_FILE = path.join(__dirname, '.runtime', 'chatgpt-uia-draft-state.json');
 const CHATGPT_UIA_WATCHER_LOG = path.join(__dirname, '.runtime', 'chatgpt-uia-watcher.log');
 let chatGptUiaWatcherHealthTimer = null;
 let chatGptUiaWatcherChild = null;
 let chatGptUiaWatcherStartedAt = 0;
+let chatGptUiaWatcherPauseDepth = 0;
+let chatGptUiaDraftWorkerChild = null;
+let lastChatGptUiaActivation = { threadId: '', at: 0 };
+let lastChatGptUiaNewThreadActivation = { at: 0, scope: '', projectName: '' };
 function logChatGptUiaWatcher(event, detail = '') {
   try {
     fs.appendFileSync(CHATGPT_UIA_WATCHER_LOG, `${JSON.stringify({
@@ -37,10 +45,9 @@ function logChatGptUiaWatcher(event, detail = '') {
 }
 function startChatGptUiaWatcher() {
   if (process.platform !== 'win32' || !fs.existsSync(CHATGPT_UIA_WATCHER_SCRIPT)) return;
+  if (chatGptUiaWatcherPauseDepth > 0) return;
   if (chatGptUiaWatcherChild && chatGptUiaWatcherChild.exitCode === null) {
-    if (Date.now() - chatGptUiaWatcherStartedAt < 60000) return;
-    try { chatGptUiaWatcherChild.kill(); } catch {}
-    chatGptUiaWatcherChild = null;
+    return;
   }
   try {
     // Resolve PowerShell explicitly.  The bridge is often launched by a
@@ -51,10 +58,10 @@ function startChatGptUiaWatcher() {
       ? path.join(process.env.SystemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
       : 'powershell.exe';
     const child = spawn(powershell, [
-      '-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden',
+      '-NoProfile', '-STA', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden',
       '-File', CHATGPT_UIA_WATCHER_SCRIPT,
       '-OutputFile', CHATGPT_UIA_STATE_FILE,
-      '-IntervalMs', '1500',
+      '-IntervalMs', '500',
     ], { windowsHide: true, detached: false, stdio: 'ignore', cwd: path.dirname(CHATGPT_UIA_WATCHER_SCRIPT) });
     chatGptUiaWatcherChild = child;
     chatGptUiaWatcherStartedAt = Date.now();
@@ -69,20 +76,91 @@ function startChatGptUiaWatcher() {
     logChatGptUiaWatcher('start-error', error?.message || error);
   }
 }
+function startChatGptUiaDraftWorker() {
+  if (process.platform !== 'win32' || !fs.existsSync(CHATGPT_UIA_DRAFT_WORKER_SCRIPT)) return;
+  if (chatGptUiaDraftWorkerChild && chatGptUiaDraftWorkerChild.exitCode === null) return;
+  try {
+    if (Date.now() - fs.statSync(CHATGPT_UIA_DRAFT_STATE_FILE).mtimeMs < 2000) return;
+  } catch {}
+  try {
+    const powershell = process.env.SystemRoot
+      ? path.join(process.env.SystemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
+      : 'powershell.exe';
+    const child = spawn(powershell, [
+      '-NoProfile', '-STA', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden',
+      '-File', CHATGPT_UIA_DRAFT_WORKER_SCRIPT,
+      '-CommandFile', CHATGPT_UIA_DRAFT_COMMAND_FILE,
+      '-WatcherStateFile', CHATGPT_UIA_STATE_FILE,
+      '-DraftStateFile', CHATGPT_UIA_DRAFT_STATE_FILE,
+      '-IntervalMs', '120',
+    ], { windowsHide: true, detached: false, stdio: 'ignore', cwd: path.dirname(CHATGPT_UIA_DRAFT_WORKER_SCRIPT) });
+    chatGptUiaDraftWorkerChild = child;
+    child.once('error', error => logChatGptUiaWatcher('draft-worker-spawn-error', error?.message || error));
+    child.once('exit', (code, signal) => {
+      if (chatGptUiaDraftWorkerChild === child) chatGptUiaDraftWorkerChild = null;
+      logChatGptUiaWatcher('draft-worker-exit', `code=${code}; signal=${signal || ''}`);
+    });
+    child.unref();
+    logChatGptUiaWatcher('draft-worker-spawn', `pid=${child.pid || 0}`);
+  } catch (error) {
+    logChatGptUiaWatcher('draft-worker-start-error', error?.message || error);
+  }
+}
+function pauseChatGptUiaWatcher() {
+  chatGptUiaWatcherPauseDepth += 1;
+  const child = chatGptUiaWatcherChild;
+  if (!child || child.exitCode !== null) return true;
+  chatGptUiaWatcherChild = null;
+  try { child.kill('SIGTERM'); } catch {}
+  logChatGptUiaWatcher('pause-for-send', `pid=${child.pid || 0}`);
+  return true;
+}
+function resumeChatGptUiaWatcher() {
+  chatGptUiaWatcherPauseDepth = Math.max(0, chatGptUiaWatcherPauseDepth - 1);
+  if (chatGptUiaWatcherPauseDepth === 0) startChatGptUiaWatcher();
+}
 function readChatGptUiaSnapshotFile(file, maxAgeMs = 12000) {
   try {
     const stat = fs.statSync(file);
     if (Date.now() - stat.mtimeMs > maxAgeMs) return null;
     const value = JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, ''));
-    if (!value || value.available !== true || !String(value.currentTitle || '').trim()) return null;
+    if (!value || value.available !== true || Number(value.windowHandle) <= 0) return null;
     return value;
+  } catch {
+    return null;
+  }
+}
+function readChatGptUiaRawSnapshot(maxAgeMs = 12000) {
+  try {
+    const stat = fs.statSync(CHATGPT_UIA_STATE_FILE);
+    if (Date.now() - stat.mtimeMs > maxAgeMs) return null;
+    const value = JSON.parse(fs.readFileSync(CHATGPT_UIA_STATE_FILE, 'utf8').replace(/^\uFEFF/, ''));
+    return value && Number(value.windowHandle) > 0 ? value : null;
   } catch {
     return null;
   }
 }
 function readChatGptUiaSnapshot(maxAgeMs = 12000) {
   if (process.platform !== 'win32') return null;
-  return readChatGptUiaSnapshotFile(CHATGPT_UIA_STATE_FILE, maxAgeMs);
+  const snapshot = readChatGptUiaSnapshotFile(CHATGPT_UIA_STATE_FILE, maxAgeMs);
+  if (!snapshot) return null;
+  try {
+    const stat = fs.statSync(CHATGPT_UIA_DRAFT_STATE_FILE);
+    if (Date.now() - stat.mtimeMs <= 2000) {
+      const draftState = JSON.parse(fs.readFileSync(CHATGPT_UIA_DRAFT_STATE_FILE, 'utf8').replace(/^\uFEFF/, ''));
+      if (draftState?.ok && Number(draftState.windowHandle) === Number(snapshot.windowHandle)) {
+        snapshot.draftCommandId = String(draftState.appliedCommandId || '');
+        snapshot.draftThreadId = String(draftState.appliedThreadId || '');
+        snapshot.draftError = String(draftState.error || '');
+        const observedAt = Date.parse(String(draftState.composerObservedAt || ''));
+        if (Number.isFinite(observedAt) && Date.now() - observedAt <= 2000) {
+          snapshot.composerText = String(draftState.composerText || '');
+          snapshot.composerObservedAt = String(draftState.composerObservedAt || '');
+        }
+      }
+    }
+  } catch {}
+  return snapshot;
 }
 async function readChatGptUiaSnapshotFresh() {
   if (process.platform !== 'win32' || !fs.existsSync(CHATGPT_UIA_WATCHER_SCRIPT)) return null;
@@ -111,6 +189,101 @@ async function readChatGptUiaSnapshotFresh() {
 // several seconds of latency.  handleThreads refreshes this snapshot; the
 // gui-status route can then resolve the UIA title synchronously.
 let chatGptUiaThreadLookup = { at: 0, threads: [] };
+let codexDesktopLogRouteState = {
+  file: '',
+  size: 0,
+  threadId: '',
+  at: 0,
+  discoveredAt: 0,
+};
+
+function findLatestCodexDesktopLogFile() {
+  const packagesRoot = path.join(String(process.env.LOCALAPPDATA || ''), 'Packages');
+  if (!fs.existsSync(packagesRoot)) return '';
+  const candidates = [];
+  let packageNames = [];
+  try { packageNames = fs.readdirSync(packagesRoot).filter(name => /^OpenAI\.Codex_/i.test(name)); } catch {}
+  for (const packageName of packageNames) {
+    const logsRoot = path.join(packagesRoot, packageName, 'LocalCache', 'Local', 'Codex', 'Logs');
+    if (!fs.existsSync(logsRoot)) continue;
+    const stack = [{ dir: logsRoot, depth: 0 }];
+    while (stack.length) {
+      const current = stack.pop();
+      let entries = [];
+      try { entries = fs.readdirSync(current.dir, { withFileTypes: true }); } catch { continue; }
+      for (const entry of entries) {
+        const full = path.join(current.dir, entry.name);
+        if (entry.isDirectory() && current.depth < 4) {
+          stack.push({ dir: full, depth: current.depth + 1 });
+        } else if (entry.isFile() && /codex-desktop-.*-t0-.*\.log$/i.test(entry.name)) {
+          try { candidates.push({ file: full, mtimeMs: fs.statSync(full).mtimeMs }); } catch {}
+        }
+      }
+    }
+  }
+  candidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
+  return candidates[0]?.file || '';
+}
+
+function readCodexDesktopActiveThreadId() {
+  if (process.platform !== 'win32') return '';
+  const now = Date.now();
+  if (!codexDesktopLogRouteState.file || now - codexDesktopLogRouteState.discoveredAt > 2500) {
+    const latest = findLatestCodexDesktopLogFile();
+    codexDesktopLogRouteState.discoveredAt = now;
+    if (latest && latest !== codexDesktopLogRouteState.file) {
+      codexDesktopLogRouteState.file = latest;
+      codexDesktopLogRouteState.size = 0;
+      codexDesktopLogRouteState.threadId = '';
+      codexDesktopLogRouteState.at = 0;
+    }
+  }
+  const file = codexDesktopLogRouteState.file;
+  if (!file) return codexDesktopLogRouteState.threadId || '';
+  try {
+    const stat = fs.statSync(file);
+    if (stat.size < codexDesktopLogRouteState.size) codexDesktopLogRouteState.size = 0;
+    if (stat.size > codexDesktopLogRouteState.size) {
+      const firstRead = codexDesktopLogRouteState.size === 0;
+      const maxRead = firstRead ? 64 * 1024 * 1024 : 2 * 1024 * 1024;
+      const start = firstRead ? Math.max(0, stat.size - maxRead) : Math.max(codexDesktopLogRouteState.size, stat.size - maxRead);
+      const length = stat.size - start;
+      const buffer = Buffer.alloc(length);
+      const fd = fs.openSync(file, 'r');
+      try { fs.readSync(fd, buffer, 0, length, start); } finally { fs.closeSync(fd); }
+      const text = buffer.toString('utf8');
+      // Resume/capture log entries can arrive several seconds after their
+      // task has already become inactive.  Treating those delayed entries as
+      // navigation makes the web client jump back to the previous task,
+      // especially when two tasks share the same display title.  The desktop
+      // app's view-activity event is the only log record that states which
+      // immutable conversation id is actually visible now.
+      const activityPattern = /thread_stream_view_activity_changed\s+active=(true|false)\s+conversationId=([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/ig;
+      let match;
+      let sawActivity = false;
+      let latestId = firstRead ? '' : codexDesktopLogRouteState.threadId;
+      const activeIds = new Set(latestId ? [latestId] : []);
+      while ((match = activityPattern.exec(text))) {
+        sawActivity = true;
+        const id = match[2];
+        if (match[1].toLowerCase() === 'true') {
+          activeIds.add(id);
+          latestId = id;
+        } else {
+          activeIds.delete(id);
+          if (latestId === id) latestId = '';
+        }
+      }
+      if (!latestId && activeIds.size) latestId = [...activeIds].pop() || '';
+      if (sawActivity) {
+        codexDesktopLogRouteState.threadId = isCodexThreadId(latestId) ? latestId : '';
+        codexDesktopLogRouteState.at = now;
+      }
+      codexDesktopLogRouteState.size = stat.size;
+    }
+  } catch {}
+  return codexDesktopLogRouteState.threadId || '';
+}
 
 function normalizeChatGptTaskTitle(value) {
   return String(value || '').replace(/\s+/g, ' ').trim().toLocaleLowerCase();
@@ -137,7 +310,7 @@ function scoreChatGptTaskTitleMatch(wantedValue, candidateValue) {
   return 0;
 }
 
-function pickBestChatGptThreadMatch(wantedTitle, threads = []) {
+function pickBestChatGptThreadMatch(wantedTitle, threads = [], desktopUi = null) {
   const wanted = normalizeChatGptTaskTitle(wantedTitle);
   if (!wanted) return null;
   const ranked = (threads || [])
@@ -152,7 +325,33 @@ function pickBestChatGptThreadMatch(wantedTitle, threads = []) {
       || Number(b.item?.effectiveUpdatedMs || b.item?.guardianSortMs || b.item?.mtimeMs || 0)
         - Number(a.item?.effectiveUpdatedMs || a.item?.guardianSortMs || a.item?.mtimeMs || 0)
     );
-  return ranked.length ? ranked[0].item : null;
+  if (!ranked.length) return null;
+  const exact = ranked.filter(row => row.score >= 98);
+  const visibleTexts = (Array.isArray(desktopUi?.visibleAssistantTexts) ? desktopUi.visibleAssistantTexts : [])
+    .map(item => normalizeHistoryText(item?.text || item || ''))
+    .filter(text => text.length >= 10);
+  // Resolve the desktop identity by conversation content even when the
+  // current lookup happens to contain only one same-title task. A filtered
+  // account snapshot is not proof that another same-title session does not
+  // exist.
+  if (exact.length && visibleTexts.length) {
+    const scored = exact.map(row => {
+      let contentScore = 0;
+      try {
+        const history = parseCodexThreadHistory(row.item.id, 100);
+        const historyTexts = new Set((history.messages || [])
+          .map(message => normalizeHistoryText(message?.text || ''))
+          .filter(Boolean));
+        for (const text of visibleTexts) {
+          if (historyTexts.has(text)) contentScore += Math.min(200, 20 + text.length);
+        }
+      } catch {}
+      return { ...row, contentScore };
+    }).sort((a, b) => b.contentScore - a.contentScore || b.score - a.score);
+    if (scored[0]?.contentScore > 0 && (scored.length === 1 || scored[0].contentScore > (scored[1]?.contentScore || 0))) return scored[0].item;
+  }
+  if (exact.length === 1 && lastChatGptUiaActivation.threadId === exact[0].item.id) return exact[0].item;
+  return null;
 }
 
 function resolveChatGptUiaActiveThread() {
@@ -160,23 +359,38 @@ function resolveChatGptUiaActiveThread() {
   // The watcher may keep the last readable title while the desktop header is
   // animating.  That value is useful for diagnostics but must never drive a
   // foreground-thread switch, or the web page can jump back to an old task.
-  if (desktopUi?.titleSource === 'last-good-title') return null;
-  const wantedTitle = normalizeChatGptTaskTitle(desktopUi?.currentTitle);
-  if (!desktopUi || !wantedTitle) return null;
-  const best = pickBestChatGptThreadMatch(desktopUi.currentTitle, chatGptUiaThreadLookup.threads || []);
-  if (!best) return null;
+  if (!desktopUi) return null;
+  // The official desktop log records the immutable conversation/session id
+  // on every route change. It is the authority for desktop -> web following;
+  // display titles are deliberately never used as identity because multiple
+  // tasks may have exactly the same title.
+  const loggedThreadId = readCodexDesktopActiveThreadId();
+  const exactThreadId = isCodexThreadId(loggedThreadId)
+    ? loggedThreadId
+    : (isCodexThreadId(lastChatGptUiaActivation.threadId) ? lastChatGptUiaActivation.threadId : '');
+  if (!exactThreadId) return null;
+  const exactThread = (chatGptUiaThreadLookup.threads || []).find(item => item?.id === exactThreadId) || {
+    id: exactThreadId,
+    name: String(desktopUi.currentTitle || ''),
+    title: String(desktopUi.currentTitle || ''),
+  };
+  if (lastChatGptUiaActivation.threadId !== exactThreadId) {
+    lastChatGptUiaActivation = { threadId: exactThreadId, at: Date.now() };
+  }
   return {
-    thread: best,
+    thread: exactThread,
     desktopUi,
   };
 }
 if (!readChatGptUiaSnapshot(15000)) startChatGptUiaWatcher();
+startChatGptUiaDraftWorker();
 // Keep the observer alive across bridge hot reloads and transient UIA errors.
-// The Node parent tracks the child and only replaces a stale or hung watcher,
-// so health checks cannot create a competing full-tree scan.
+// The watcher itself owns a named mutex, so this is safe even if a previous
+// instance is still alive; a second launch exits immediately.
 if (process.platform === 'win32') {
   chatGptUiaWatcherHealthTimer = setInterval(() => {
     if (!readChatGptUiaSnapshot(15000)) startChatGptUiaWatcher();
+    startChatGptUiaDraftWorker();
   }, 5000);
   chatGptUiaWatcherHealthTimer.unref?.();
 }
@@ -4285,7 +4499,7 @@ async function handleThreads(req, res) {
   let activeThreadTitle = '';
   const desktopUi = readChatGptUiaSnapshot();
   if (desktopUi && desktopUi.currentTitle) {
-    const bestActive = pickBestChatGptThreadMatch(desktopUi.currentTitle, chatGptUiaThreadLookup.threads || []);
+    const bestActive = pickBestChatGptThreadMatch(desktopUi.currentTitle, chatGptUiaThreadLookup.threads || [], desktopUi);
     if (bestActive) {
       activeThreadId = bestActive.id;
       activeThreadTitle = String(desktopUi.currentTitle || bestActive.name || bestActive.title || '').trim();
@@ -6018,6 +6232,8 @@ async function handleCodexGuiStatus(req, res) {
       const nextState = updateCodexMiniActiveThread(uiaActive.thread.id, 'windows-uia-current-task', {
         title: String(uiaActive.desktopUi.currentTitle || uiaActive.thread.name || ''),
       });
+      let desktopComposerText = String(uiaActive.desktopUi.composerText || '').trim();
+      if (/^(?:Work with ChatGPT|Ask anything|Message(?: ChatGPT)?|要求后续变更|发送消息给.*)$/i.test(desktopComposerText)) desktopComposerText = '';
       return json(res, 200, {
         ok: true,
         available: true,
@@ -6034,6 +6250,10 @@ async function handleCodexGuiStatus(req, res) {
         desktopUi: {
           available: uiaActive.desktopUi.available === true,
           currentTitle: String(uiaActive.desktopUi.currentTitle || ''),
+          composerText: desktopComposerText,
+          visibleAssistantTexts: Array.isArray(uiaActive.desktopUi.visibleAssistantTexts)
+            ? uiaActive.desktopUi.visibleAssistantTexts.slice(-24)
+            : [],
           updatedAt: String(uiaActive.desktopUi.updatedAt || ''),
         },
       });
@@ -6791,6 +7011,27 @@ function isCodexCdpUnavailableError(error) {
 }
 
 const codexCliFallbackRuns = new Map();
+async function waitForSessionTextAfterOffset(sessionFile = '', beforeSize = 0, text = '', timeoutMs = 5200) {
+  if (!sessionFile || !String(text || '').trim()) return false;
+  const needle = String(text).trim().slice(0, 160);
+  const deadline = Date.now() + Math.max(250, Number(timeoutMs) || 0);
+  while (Date.now() < deadline) {
+    try {
+      const stat = fs.statSync(sessionFile);
+      if (stat.size > beforeSize) {
+        const fd = fs.openSync(sessionFile, 'r');
+        const length = stat.size - beforeSize;
+        const buffer = Buffer.alloc(Math.min(length, 4 * 1024 * 1024));
+        fs.readSync(fd, buffer, 0, buffer.length, beforeSize);
+        fs.closeSync(fd);
+        if (buffer.toString('utf8').includes(needle)) return true;
+      }
+    } catch {}
+    await delay(250);
+  }
+  return false;
+}
+
 async function runCodexCliFallback({ threadId = '', text = '', cwd = '', attachments = [], expectNewThread = false, sessionFile = '' } = {}) {
   const key = expectNewThread ? `new:${cwd || 'conversation'}` : `thread:${threadId}`;
   const prior = codexCliFallbackRuns.get(key);
@@ -6814,23 +7055,7 @@ async function runCodexCliFallback({ threadId = '', text = '', cwd = '', attachm
     // 返回成功。否则 CLI 进程虽被创建，实际会因账号/会话异常立即结束，
     // 前端就会出现“已发送但一直等待”的假状态。
     if (!expectNewThread && sessionFile) {
-      const needle = prompt.slice(0, 160);
-      const deadline = Date.now() + 5200;
-      let confirmed = false;
-      while (Date.now() < deadline) {
-        try {
-          const stat = fs.statSync(sessionFile);
-          if (stat.size > beforeSize) {
-            const fd = fs.openSync(sessionFile, 'r');
-            const length = stat.size - beforeSize;
-            const buffer = Buffer.alloc(Math.min(length, 1024 * 1024));
-            fs.readSync(fd, buffer, 0, buffer.length, beforeSize);
-            fs.closeSync(fd);
-            if (buffer.toString('utf8').includes(needle)) { confirmed = true; break; }
-          }
-        } catch {}
-        await new Promise(resolve => setTimeout(resolve, 250));
-      }
+      const confirmed = await waitForSessionTextAfterOffset(sessionFile, beforeSize, prompt, 45000);
       if (!confirmed) {
         const error = new Error('Codex CLI 已启动，但没有确认消息写入当前桌面任务。');
         error.code = 'CODEX_CLI_MESSAGE_NOT_CONFIRMED';
@@ -11933,6 +12158,10 @@ async function focusTarget(target, threadId = '', options = {}) {
 async function activateCodexThread(threadId = '', options = {}) {
   if (!isCodexThreadId(threadId)) return;
   if (options.allowCached && hasFreshCodexThreadActivation(threadId)) return;
+  if (IS_WINDOWS && fs.existsSync(CHATGPT_UIA_SELECT_SCRIPT)) {
+    await activateChatGptThreadWithUia(threadId);
+    return;
+  }
   try {
     await withCodexCdp(client => cdpClickThread(client, threadId));
     return;
@@ -11956,16 +12185,42 @@ function resolveChatGptThreadTitle(threadId = '') {
 
 async function activateChatGptThreadWithUia(threadId = '', cdpError = null) {
   if (!fs.existsSync(CHATGPT_UIA_SELECT_SCRIPT)) throw cdpError || new Error('ChatGPT UIA selector is unavailable');
-  const title = resolveChatGptThreadTitle(threadId);
-  if (!title) throw cdpError || new Error(`Cannot resolve ChatGPT task title for ${threadId}`);
-
   const current = readChatGptUiaSnapshot(12000);
-  const wantedScore = scoreChatGptTaskTitleMatch(title, current?.currentTitle);
+  const cachedThread = (chatGptUiaThreadLookup.threads || []).find(item => item?.id === threadId);
+  const cachedTitle = String(cachedThread?.name || cachedThread?.title || '').trim();
+  const wantedScore = scoreChatGptTaskTitleMatch(cachedTitle, current?.currentTitle);
   // Similar task titles are common (for example “手机codex部署” and
   // “手机codex部署1”).  Substring/fuzzy scores are useful for locating a
   // row, but they are not proof that the desktop is already on this thread.
   // Only an exact/space-normalized title match may short-circuit activation.
-  if (wantedScore >= 98) return;
+  // A web click already navigates by the official thread id. The subsequent
+  // send must reuse that freshly confirmed activation instead of navigating
+  // again: a second deep link can transiently hide the sidebar row and make
+  // the selector report a false failure. Never cache by title alone because
+  // titles are not unique.
+  if (wantedScore >= 98
+      && lastChatGptUiaActivation.threadId === threadId
+      && Date.now() - lastChatGptUiaActivation.at < 120000) return;
+  const explorer = process.env.SystemRoot
+    ? path.join(process.env.SystemRoot, 'explorer.exe')
+    : 'explorer.exe';
+  const deepLink = `codex://threads/${threadId}`;
+  try {
+    const navigation = spawn(explorer, [deepLink], {
+      windowsHide: true,
+      detached: true,
+      stdio: 'ignore',
+    });
+    navigation.unref();
+    lastChatGptUiaActivation = { threadId, at: Date.now() };
+    // The immutable session-id deep link is the authoritative navigation.
+    // Allow the desktop composer to hydrate, but do not rescan or match by
+    // display title because titles are neither unique nor stable.
+    await delay(550);
+    return;
+  } catch {}
+  const title = cachedTitle || resolveChatGptThreadTitle(threadId);
+  if (!title) throw cdpError || new Error(`Cannot resolve ChatGPT task title for ${threadId}`);
   const powershell = process.env.SystemRoot
     ? path.join(process.env.SystemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
     : 'powershell.exe';
@@ -11981,7 +12236,9 @@ async function activateChatGptThreadWithUia(threadId = '', cdpError = null) {
   ];
   let selected;
   try {
-    selected = await runCommandOutput(powershell, args, 12000);
+    // Keep UIA row selection as a compatibility fallback for older Codex
+    // builds that do not register the official codex://threads deep link.
+    selected = await runCommandOutput(powershell, args, 9000);
   } finally {
     try { fs.unlinkSync(payloadFile); } catch {}
   }
@@ -11990,6 +12247,11 @@ async function activateChatGptThreadWithUia(threadId = '', cdpError = null) {
     error.code = 'CHATGPT_UIA_SELECT_FAILED';
     throw error;
   }
+  lastChatGptUiaActivation = { threadId, at: Date.now() };
+  // The header changes before the thread composer finishes hydrating. Give
+  // the official deep-link navigation a short settle window so paste/Enter
+  // cannot land in the previous thread's composer.
+  await delay(800);
   // The send script immediately performs its own exact header check before
   // touching the composer. Avoid three extra full UI-tree scans here: on
   // Windows they compete with the watcher and can delay a single send by a
@@ -11997,23 +12259,22 @@ async function activateChatGptThreadWithUia(threadId = '', cdpError = null) {
   return;
 }
 
-async function sendChatGptMessageWithUia({ threadId = '', text = '', attachments = [] } = {}) {
+async function sendChatGptMessageWithUiaWithoutWatcher({ threadId = '', titleOverride = '', text = '', attachments = [], skipActivation = false } = {}) {
   if (!IS_WINDOWS || !fs.existsSync(CHATGPT_UIA_SEND_SCRIPT)) {
     const error = new Error('Windows UI Automation sender is unavailable');
     error.code = 'CHATGPT_UIA_SEND_UNAVAILABLE';
     throw error;
   }
-  const title = resolveChatGptThreadTitle(threadId);
+  const title = String(titleOverride || '').trim() || resolveChatGptThreadTitle(threadId);
   if (!title) {
     const error = new Error(`Cannot resolve ChatGPT task title for ${threadId}`);
     error.code = 'CHATGPT_UIA_SEND_TITLE_MISSING';
     throw error;
   }
-  await activateChatGptThreadWithUia(threadId);
-  const beforeSnapshot = readChatGptUiaSnapshot(12000) || await readChatGptUiaSnapshotFresh();
-  const baselineAssistantTexts = Array.isArray(beforeSnapshot?.visibleAssistantTexts)
-    ? beforeSnapshot.visibleAssistantTexts.map(item => String(item?.text || '').replace(/\s+/g, ' ').trim()).filter(Boolean)
-    : [];
+  if (!skipActivation) await activateChatGptThreadWithUia(threadId);
+  // The send script captures its own baseline from the exact target window.
+  // Avoid a second full UIA scan here; it races the dynamic Electron tree.
+  const baselineAssistantTexts = [];
   fs.mkdirSync(UPLOAD_DIR, { recursive: true });
   const payloadFile = path.join(UPLOAD_DIR, `uia-send-${Date.now()}-${crypto.randomBytes(5).toString('hex')}.json`);
   fs.writeFileSync(payloadFile, JSON.stringify({
@@ -12026,10 +12287,10 @@ async function sendChatGptMessageWithUia({ threadId = '', text = '', attachments
     : 'powershell.exe';
   try {
     const result = await runCommandOutput(powershell, [
-      '-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden',
+      '-NoProfile', '-ExecutionPolicy', 'Bypass',
       '-File', CHATGPT_UIA_SEND_SCRIPT,
       '-PayloadFile', payloadFile,
-    ], 30000);
+    ], 45000);
     if (!result.ok) {
       const error = new Error(result.stderr || result.stdout || 'Windows UI Automation did not send the message');
       error.code = 'CHATGPT_UIA_SEND_FAILED';
@@ -12049,6 +12310,177 @@ async function sendChatGptMessageWithUia({ threadId = '', text = '', attachments
     return { ...parsed, baselineAssistantTexts: directBaseline.length ? directBaseline : baselineAssistantTexts };
   } finally {
     try { fs.unlinkSync(payloadFile); } catch {}
+  }
+}
+
+async function sendChatGptMessageWithUia(options = {}) {
+  // Select by session id while the observer is still running, then let it
+  // publish the target task's composer/draft before pausing UIA for typing.
+  await activateChatGptThreadWithUia(options.threadId || '');
+  await delay(650);
+  const watcherPaused = pauseChatGptUiaWatcher();
+  if (watcherPaused) await delay(500);
+  try {
+    return await sendChatGptMessageWithUiaWithoutWatcher({ ...options, skipActivation: true });
+  } finally {
+    if (watcherPaused) resumeChatGptUiaWatcher();
+  }
+}
+
+async function sendNewChatGptMessageWithUia(options = {}) {
+  const watcherPaused = pauseChatGptUiaWatcher();
+  if (watcherPaused) await delay(350);
+  try {
+    return await sendChatGptMessageWithUiaWithoutWatcher({
+      ...options,
+      threadId: '',
+      titleOverride: 'New task',
+      skipActivation: true,
+    });
+  } finally {
+    if (watcherPaused) resumeChatGptUiaWatcher();
+  }
+}
+
+async function setChatGptDraftWithUia({ threadId = '', text = '' } = {}) {
+  if (!IS_WINDOWS || !isCodexThreadId(threadId) || !fs.existsSync(CHATGPT_UIA_DRAFT_WORKER_SCRIPT)) {
+    const error = new Error('Windows desktop draft synchronization is unavailable');
+    error.code = 'CHATGPT_UIA_DRAFT_UNAVAILABLE';
+    throw error;
+  }
+  startChatGptUiaDraftWorker();
+  const cachedSessionIsTarget = lastChatGptUiaActivation.threadId === threadId
+    && Date.now() - Number(lastChatGptUiaActivation.at || 0) < 30 * 60 * 1000;
+  if (!cachedSessionIsTarget) {
+    // The deep link contains the immutable session id. Never select a draft
+    // target by title: two tasks are allowed to have the same display name.
+    await activateChatGptThreadWithUia(threadId);
+    await delay(350);
+  }
+  const activationOwnsTarget = lastChatGptUiaActivation.threadId === threadId
+    && Date.now() - Number(lastChatGptUiaActivation.at || 0) < 30 * 60 * 1000;
+  if (!activationOwnsTarget) {
+    const error = new Error('Windows desktop is not on the requested session id');
+    error.code = 'CHATGPT_UIA_SESSION_NOT_CONFIRMED';
+    throw error;
+  }
+  // Immediately after an exact deep-link switch the desktop header can be
+  // blank for one animation frame while the composer is already hydrated.
+  // The session id was established by the deep link, so use the fresh raw
+  // geometry instead of falling back to a stale title-derived identity.
+  const snapshot = readChatGptUiaRawSnapshot(5000);
+  if (!snapshot?.windowHandle || !snapshot?.composerRect) {
+    const error = new Error('Windows desktop composer is unavailable');
+    error.code = 'CHATGPT_UIA_DRAFT_UNAVAILABLE';
+    throw error;
+  }
+  const commandId = `${Date.now()}-${crypto.randomBytes(6).toString('hex')}`;
+  writeJsonObjectFileAtomic(CHATGPT_UIA_DRAFT_COMMAND_FILE, {
+    id: commandId,
+    threadId,
+    text: String(text || ''),
+    windowHandle: Number(snapshot.windowHandle),
+    createdAt: new Date().toISOString(),
+  });
+  const deadline = Date.now() + 6500;
+  while (Date.now() < deadline) {
+    try {
+      const state = JSON.parse(fs.readFileSync(CHATGPT_UIA_DRAFT_STATE_FILE, 'utf8').replace(/^\uFEFF/, ''));
+      if (String(state?.processedCommandId || '') === commandId) {
+        if (String(state?.appliedCommandId || '') === commandId && String(state?.appliedThreadId || '') === threadId) {
+          return { ok: true, accepted: true, confirmed: true, method: 'windows-uia-draft-message', commandId };
+        }
+        const error = new Error(String(state?.error || 'Windows desktop draft was not confirmed'));
+        error.code = 'CHATGPT_UIA_DRAFT_NOT_CONFIRMED';
+        throw error;
+      }
+    } catch (error) {
+      if (error?.code === 'CHATGPT_UIA_DRAFT_NOT_CONFIRMED') throw error;
+    }
+    await delay(60);
+  }
+  const error = new Error('Windows desktop draft confirmation timed out');
+  error.code = 'CHATGPT_UIA_DRAFT_NOT_CONFIRMED';
+  throw error;
+}
+
+async function activateNewChatGptThreadWithUia({ scope = 'conversation', projectName = '', anchorThreadId = '' } = {}) {
+  if (!IS_WINDOWS || !fs.existsSync(CHATGPT_UIA_NEW_THREAD_SCRIPT)) {
+    const error = new Error('Windows desktop new-task control is unavailable');
+    error.code = 'CHATGPT_UIA_NEW_THREAD_UNAVAILABLE';
+    throw error;
+  }
+  if (scope === 'project' && isCodexThreadId(anchorThreadId)) {
+    await activateChatGptThreadWithUia(anchorThreadId);
+    await delay(350);
+  }
+  fs.mkdirSync(UPLOAD_DIR, { recursive: true });
+  const payloadFile = path.join(UPLOAD_DIR, `uia-new-thread-${Date.now()}-${crypto.randomBytes(5).toString('hex')}.json`);
+  fs.writeFileSync(payloadFile, JSON.stringify({
+    scope: scope === 'project' ? 'project' : 'conversation',
+    projectName: String(projectName || '').trim(),
+    controlNames: scope === 'project'
+      ? [`在 ${String(projectName || '').trim()} 中新建任务`, `在 ${String(projectName || '').trim()} 中新建对话`]
+      : ['新建任务', '新建对话', '开始新任务', 'New task', 'New chat', 'New conversation'],
+  }), 'utf8');
+  const powershell = process.env.SystemRoot
+    ? path.join(process.env.SystemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
+    : 'powershell.exe';
+  const watcherPaused = pauseChatGptUiaWatcher();
+  if (watcherPaused) await delay(250);
+  try {
+    const result = await runCommandOutput(powershell, [
+      '-NoProfile', '-STA', '-ExecutionPolicy', 'Bypass',
+      '-File', CHATGPT_UIA_NEW_THREAD_SCRIPT,
+      '-PayloadFile', payloadFile,
+    ], 15000);
+    if (!result.ok) {
+      const error = new Error(result.stderr || result.stdout || 'Windows desktop did not open a new task');
+      error.code = 'CHATGPT_UIA_NEW_THREAD_FAILED';
+      throw error;
+    }
+    const lines = String(result.stdout || '').trim().split(/\r?\n/).filter(Boolean);
+    let parsed = null;
+    try { parsed = JSON.parse(lines[lines.length - 1] || '{}'); } catch {}
+    if (!parsed?.ok) {
+      const error = new Error('Windows desktop did not confirm the new task');
+      error.code = 'CHATGPT_UIA_NEW_THREAD_FAILED';
+      throw error;
+    }
+    lastChatGptUiaActivation = { threadId: '', at: Date.now() };
+    lastChatGptUiaNewThreadActivation = {
+      at: Date.now(),
+      scope: scope === 'project' ? 'project' : 'conversation',
+      projectName: String(projectName || '').trim(),
+    };
+    return parsed;
+  } finally {
+    try { fs.unlinkSync(payloadFile); } catch {}
+    if (watcherPaused) resumeChatGptUiaWatcher();
+  }
+}
+
+async function handleCodexDraft(req, res) {
+  let payload = {};
+  try { payload = JSON.parse(await readBody(req) || '{}'); }
+  catch { return json(res, 400, { ok: false, code: 'BAD_REQUEST', message: '草稿同步请求格式不正确。' }); }
+  const threadId = String(payload.threadId || '').trim();
+  const text = String(payload.text || '');
+  if (!isCodexThreadId(threadId)) return json(res, 400, { ok: false, code: 'THREAD_REQUIRED', message: '缺少有效的 session ID。' });
+  if (text.length > 100000) return json(res, 413, { ok: false, code: 'DRAFT_TOO_LARGE', message: '草稿内容过长。' });
+  try {
+    const result = await setChatGptDraftWithUia({ threadId, text });
+    return json(res, 200, {
+      ok: true,
+      threadId,
+      text,
+      method: result.method,
+      commandId: result.commandId || '',
+      accepted: result.accepted === true,
+      updatedAt: new Date().toISOString(),
+    });
+  } catch (error) {
+    return json(res, 409, { ok: false, code: error.code || 'DRAFT_SYNC_FAILED', message: error.message || '草稿同步失败。' });
   }
 }
 
@@ -12129,6 +12561,16 @@ function enrichStatusWithWindowsUiaRun(status, options = {}, snapshotOverride = 
   const threadId = status?.threadId || options.threadId || '';
   const run = activeWindowsUiaSendRun(threadId, options.clientRequestId || '');
   if (!run) return status;
+  // The session log becomes authoritative as soon as the turn is complete.
+  // Visible UI rows can shift when the conversation scrolls; an old answer
+  // that re-enters the viewport must never be recorded as a new final answer.
+  if (status?.status === 'complete' && String(status?.final || '').trim()) {
+    run.final = String(status.final).trim();
+    run.completedAt = status.completedAt || status.updatedAt || new Date().toISOString();
+    run.updatedAt = status.updatedAt || run.completedAt;
+    persistWindowsUiaSendRuns();
+    return status;
+  }
   const snapshot = snapshotOverride || readChatGptUiaSnapshot(12000);
   const title = resolveChatGptThreadTitle(threadId);
   if (!snapshot || scoreChatGptTaskTitleMatch(title, snapshot.currentTitle) < 98) return status;
@@ -12141,11 +12583,11 @@ function enrichStatusWithWindowsUiaRun(status, options = {}, snapshotOverride = 
   if (snapshot.desktopRunning) run.sawRunning = true;
   run.updatedAt = snapshot.updatedAt || new Date().toISOString();
 
-  if (!snapshot.desktopRunning && latest && (delta.length || (run.sawRunning && changed))) {
-    run.final = latest.text;
-    run.completedAt = snapshot.updatedAt || new Date().toISOString();
-    persistWindowsUiaSendRuns();
-  }
+  // Visible accessibility rows are useful for a live preview, but they are
+  // not a reliable completion boundary: scrolling can make an older reply
+  // enter the viewport just after a new send. Only the exact session log turn
+  // above may finalize a run. This keeps same-title and rapid consecutive
+  // sends from inheriting the previous task's answer.
   const common = {
     ...(status || {}),
     ok: true,
@@ -12180,7 +12622,9 @@ function enrichStatusWithWindowsUiaRun(status, options = {}, snapshotOverride = 
     active: true,
     status: snapshot.desktopRunning ? 'running' : 'waiting',
     durationMs: Math.max(0, Date.now() - run.createdAt),
-    preview: delta.length ? delta.map(item => item.text).join('\n\n') : '已发送，等待 Codex 开始处理这条消息…',
+    preview: delta.length && snapshot.desktopRunning
+      ? delta.map(item => item.text).join('\n\n')
+      : '已发送，等待 Codex 开始处理这条消息…',
     final: '',
     error: '',
   };
@@ -12190,14 +12634,31 @@ function mergeWindowsUiaHistory(history, threadId = '', limit = MAX_HISTORY_MESS
   const base = history && typeof history === 'object' ? history : { ok: true, available: false, threadId, messages: [] };
   const messages = Array.isArray(base.messages) ? [...base.messages] : [];
   const runs = windowsUiaSendRuns.get(threadId) || [];
-  const hasNearMessage = (role, text, timestamp) => messages.some(item => {
-    if (item?.role !== role || String(item?.text || '').replace(/\s+/g, ' ').trim() !== String(text || '').replace(/\s+/g, ' ').trim()) return false;
+  const normalizedHistoryText = value => String(value || '').replace(/\s+/g, ' ').trim();
+  const equivalentHistoryText = (left, right) => {
+    const a = normalizedHistoryText(left);
+    const b = normalizedHistoryText(right);
+    if (a === b) return true;
+    if (!a || !b || Math.abs(a.length - b.length) > 3) return false;
+    return a.includes(b) || b.includes(a);
+  };
+  const nearMessage = (role, text, timestamp) => messages.find(item => {
+    if (item?.role !== role || !equivalentHistoryText(item?.text, text)) return false;
     const left = Date.parse(item?.timestamp || '');
     const right = Date.parse(timestamp || '');
     return !Number.isFinite(left) || !Number.isFinite(right) || Math.abs(left - right) < 120000;
   });
+  const hasNearMessage = (role, text, timestamp) => Boolean(nearMessage(role, text, timestamp));
   for (const run of runs) {
     const userText = run.text || (run.attachments.length ? ' ' : '');
+    const realUserMessage = userText ? nearMessage('user', userText, run.startedAt) : null;
+    const realUserAt = Date.parse(realUserMessage?.timestamp || run.startedAt || '');
+    const realAssistantAfterRun = realUserMessage && messages.some(item => {
+      if (item?.role !== 'assistant') return false;
+      const at = Date.parse(item?.timestamp || '');
+      return !Number.isFinite(at) || !Number.isFinite(realUserAt)
+        || (at >= realUserAt - 1000 && at - realUserAt < 10 * 60 * 1000);
+    });
     if (userText && !hasNearMessage('user', userText, run.startedAt)) {
       const attachmentRows = run.attachments.map(item => historyAttachmentFromPath(item.filePath, threadId));
       messages.push({
@@ -12208,7 +12669,7 @@ function mergeWindowsUiaHistory(history, threadId = '', limit = MAX_HISTORY_MESS
         timestamp: run.startedAt,
       });
     }
-    if (run.final && !hasNearMessage('assistant', run.final, run.completedAt)) {
+    if (run.final && !realAssistantAfterRun && !hasNearMessage('assistant', run.final, run.completedAt)) {
       messages.push({ role: 'assistant', label: 'Codex', text: run.final, attachments: [], steps: [], timestamp: run.completedAt });
     }
   }
@@ -12354,16 +12815,24 @@ async function handleNewCodexThread(req, res) {
       });
     }
     const project = classifyThreadProject(target.cwd);
-    try {
-      if (project.isProjectThread) {
-        await activateNewCodexThread(target.cwd, target.anchorThreadId, { projectName: target.projectName || '' });
-      } else {
-        await activateNewProjectlessCodexThread(target.anchorThreadId);
+    if (IS_WINDOWS && fs.existsSync(CHATGPT_UIA_NEW_THREAD_SCRIPT)) {
+      // Current Windows builds no longer expose CDP. Go directly through the
+      // native control so opening a blank task does not inherit a CDP timeout.
+      await activateNewChatGptThreadWithUia({
+        scope: project.isProjectThread ? 'project' : 'conversation',
+        projectName: project.projectName || target.projectName || '',
+        anchorThreadId: target.anchorThreadId || '',
+      });
+    } else {
+      try {
+        if (project.isProjectThread) {
+          await activateNewCodexThread(target.cwd, target.anchorThreadId, { projectName: target.projectName || '' });
+        } else {
+          await activateNewProjectlessCodexThread(target.anchorThreadId);
+        }
+      } catch (error) {
+        if (!isCodexCdpUnavailableError(error)) throw error;
       }
-    } catch (error) {
-      // ChatGPT 新版没有 CDP 时，先登记“待首条消息创建”的目标。
-      // 真正发送首条消息由 /send 的 CLI 后备通道创建 session，避免把新任务卡在旧版 DOM 控制错误上。
-      if (!isCodexCdpUnavailableError(error)) throw error;
     }
     touchCodexMiniSyncRevision({
       activeThreadSource: 'web-new-thread',
@@ -13090,6 +13559,10 @@ async function handleSend(req, res) {
     const watchSince = new Date(Date.now() - 150).toISOString();
     const watchSinceMs = Date.parse(watchSince) || Date.now();
     const watchFile = expectNewThread ? null : selectedThreadId ? findCodexSessionFileByThreadId(selectedThreadId) : findLatestCodexSessionFile();
+    let watchFileSizeBefore = 0;
+    if (watchFile) {
+      try { watchFileSizeBefore = fs.statSync(watchFile).size; } catch {}
+    }
     let watch = target === 'codex' ? {
       since: watchSince,
       threadId: selectedThreadId,
@@ -13116,8 +13589,88 @@ async function handleSend(req, res) {
       watch,
     });
     let sendMethod = 'cdp';
+    let directUiaError = null;
+    const canSendWithWindowsUia = IS_WINDOWS && target === 'codex' && !expectNewThread && selectedThreadId && !isRemoteThreadSend;
+    const canSendNewWithWindowsUia = IS_WINDOWS
+      && target === 'codex'
+      && expectNewThread
+      && !isRemoteThreadSend
+      && Date.now() - Number(lastChatGptUiaNewThreadActivation.at || 0) < 2 * 60 * 1000;
+    const sendWithWindowsUia = async () => {
+      const uiaSend = await sendChatGptMessageWithUia({ threadId: selectedThreadId, text, attachments });
+      if (!uiaSend?.ok) throw new Error('Windows UI Automation sender did not return success');
+      // Once the native sender has pressed Enter, it is the sole owner of this
+      // user action.  A busy desktop task can keep that submission queued for
+      // longer than the normal session-log confirmation window.  Starting the
+      // CLI in that interval creates two real turns when the queued Enter is
+      // eventually accepted.
+      sendMethod = 'windows-uia-pending';
+      rememberWindowsUiaSendRun({
+        threadId: selectedThreadId,
+        clientRequestId,
+        text,
+        attachments,
+        startedAt: watchSince,
+        baselineAssistantTexts: uiaSend.baselineAssistantTexts || [],
+      });
+      if (text && watchFile) {
+        const written = await waitForSessionTextAfterOffset(watchFile, watchFileSizeBefore, text, 8000);
+        if (written) sendMethod = 'windows-uia';
+      }
+    };
+
+    if (canSendNewWithWindowsUia) {
+      const uiaSend = await sendNewChatGptMessageWithUia({ text, attachments });
+      if (!uiaSend?.ok) throw new Error('Windows UI Automation sender did not submit the first new-task message');
+      sendMethod = 'windows-uia-new';
+    }
+
+    // The current Windows Codex app does not expose a CDP port. Waiting for
+    // CDP to time out before using the native UI can exceed the HTTPS tunnel
+    // request window, even though the desktop click itself succeeds.
+    if (canSendWithWindowsUia) {
+      try {
+        await sendWithWindowsUia();
+      } catch (caught) {
+        directUiaError = caught;
+        appendCodexCliFallbackLog({ event: 'uia-send-failed', threadId: selectedThreadId, detail: String(caught?.message || caught).slice(0, 1200) });
+      }
+    }
+
+    if (canSendWithWindowsUia && directUiaError) {
+      // A native Enter can succeed just before UIA loses the re-rendered DOM.
+      // Check the authoritative session log first so a fallback can never
+      // submit the same message twice.
+      const alreadyWritten = await waitForSessionTextAfterOffset(watchFile || '', watchFileSizeBefore, text, 3500);
+      if (alreadyWritten) {
+        sendMethod = 'windows-uia-session-confirmed';
+        directUiaError = null;
+      } else {
+        // Resume through the official Codex CLI only when no user message was
+        // written by UIA. This path does not touch the desktop composer/draft.
+        const cliSafe = (attachments || []).every(item => item?.kind === 'image');
+        if (!cliSafe) throw directUiaError;
+        const fallback = await runCodexCliFallback({
+          threadId: selectedThreadId,
+          text,
+          cwd: watchFile ? (readSessionMeta(watchFile).cwd || '') : '',
+          attachments,
+          expectNewThread: false,
+          sessionFile: watchFile || '',
+        });
+        if (!fallback?.ok) throw directUiaError;
+        sendMethod = 'codex-cli-session';
+        directUiaError = null;
+      }
+    }
+
     try {
-      await pasteAndEnter(text, target, attachments, selectedThreadId, { assumeThreadSynced, skipComposerClick: directPasteWithoutClick, submitByEnter: true });
+      if (sendMethod === 'cdp') {
+        // Never hand an existing Windows desktop task to a second sender after
+        // native UI submission fails. The CLI fallback can press Enter while a
+        // desktop draft is focused, producing an unrelated/duplicate message.
+        await pasteAndEnter(text, target, attachments, selectedThreadId, { assumeThreadSynced, skipComposerClick: directPasteWithoutClick, submitByEnter: true });
+      }
       if (isCodexThreadId(selectedThreadId)) {
         updateCodexMiniActiveThread(selectedThreadId, isRemoteThreadSend ? 'send-target-remote' : 'send-target', {
           title: typeof payload.threadTitle === 'string' ? payload.threadTitle : (typeof payload.projectName === 'string' ? payload.projectName : ''),
@@ -13127,26 +13680,16 @@ async function handleSend(req, res) {
       // 新版 ChatGPT/Codex 默认可能没有 CDP 端口。仅对本机 Codex 回退到官方 CLI，
       // CLI 使用同一 CODEX_HOME 写 session 文件，桌面端和手机端随后会读到完全相同的任务。
       if (target !== 'codex' || !isCodexCdpUnavailableError(error)) throw error;
-      let uiaError = null;
-      if (IS_WINDOWS && !expectNewThread && selectedThreadId) {
+      let uiaError = directUiaError;
+      if (IS_WINDOWS && !expectNewThread && selectedThreadId && !directUiaError) {
         try {
-          const uiaSend = await sendChatGptMessageWithUia({ threadId: selectedThreadId, text, attachments });
-          if (!uiaSend?.ok) throw new Error('Windows UI Automation sender did not return success');
-          sendMethod = 'windows-uia';
-          rememberWindowsUiaSendRun({
-            threadId: selectedThreadId,
-            clientRequestId,
-            text,
-            attachments,
-            startedAt: watchSince,
-            baselineAssistantTexts: uiaSend.baselineAssistantTexts || [],
-          });
+          await sendWithWindowsUia();
         } catch (caught) {
           uiaError = caught;
           appendCodexCliFallbackLog({ event: 'uia-send-failed', threadId: selectedThreadId, detail: String(caught?.message || caught).slice(0, 1200) });
         }
       }
-      if (sendMethod !== 'windows-uia') {
+      if (!sendMethod.startsWith('windows-uia')) {
         if (isRemoteThreadSend) throw uiaError || error;
         const fallback = await runCodexCliFallback({
           threadId: selectedThreadId,
@@ -13172,9 +13715,10 @@ async function handleSend(req, res) {
         text,
         cwd: expectedNewThreadCwd,
         excludeThreadId: previousThreadId,
-      }, sendMethod === 'codex-cli-session' ? 12000 : 2600);
+      }, sendMethod === 'codex-cli-session' ? 12000 : sendMethod === 'windows-uia-new' ? 8000 : 2600);
       if (newSessionFile) {
         const newThreadId = threadIdFromSessionFile(newSessionFile);
+        if (sendMethod === 'windows-uia-new') lastChatGptUiaNewThreadActivation = { at: 0, scope: '', projectName: '' };
         updateCodexMiniActiveThread(newThreadId, 'send-created-thread', {
           title: typeof payload.threadTitle === 'string' ? payload.threadTitle : (typeof payload.projectName === 'string' ? payload.projectName : ''),
         });
@@ -13228,7 +13772,7 @@ async function handleSend(req, res) {
       ok: true,
       message: sendMethod === 'cdp'
         ? '已同步发送到 Codex。'
-        : sendMethod === 'windows-uia'
+        : sendMethod.startsWith('windows-uia')
           ? '已通过桌面界面发送，正在同步桌面端与手机端。'
           : '已通过本机 Codex 会话发送，正在同步桌面端与手机端。',
       target,
@@ -13841,6 +14385,7 @@ const server = http.createServer((req, res) => {
   if ((req.method === 'GET' || req.method === 'POST') && req.url.startsWith('/codex/remote-projects')) return handleRemoteProjects(req, res);
   if (req.method === 'GET' && req.url.startsWith('/codex/project-order')) return handleCodexProjectOrder(req, res);
   if (req.method === 'GET' && req.url.startsWith('/codex/gui-status')) return handleCodexGuiStatus(req, res);
+  if (req.method === 'POST' && req.url.startsWith('/codex/draft')) return handleCodexDraft(req, res);
   if (req.method === 'GET' && req.url.startsWith('/codex/approval-prompt')) return handleApprovalPrompt(req, res);
   if (req.method === 'GET' && req.url.startsWith('/codex/status')) return handleCodexStatus(req, res);
   if (req.method === 'POST' && req.url.startsWith('/codex/cdp-launch')) return handleCodexCdpLaunch(req, res);

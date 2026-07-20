@@ -6,6 +6,11 @@ Set-Location -LiteralPath $here
 $androidBuildRoot = "D:\Applications\AndroidBuild"
 $androidSdk = Join-Path $androidBuildRoot "android-sdk"
 $gradleBin = Join-Path $androidBuildRoot "gradle\bin\gradle.bat"
+$versionedGradleBin = Get-ChildItem -LiteralPath (Join-Path $androidBuildRoot "gradle") -Directory -Filter "gradle-*" -ErrorAction SilentlyContinue |
+  Sort-Object Name -Descending |
+  ForEach-Object { Join-Path $_.FullName "bin\gradle.bat" } |
+  Where-Object { Test-Path -LiteralPath $_ } |
+  Select-Object -First 1
 $jdkBin = Join-Path $androidBuildRoot "jdk\bin"
 if (Test-Path -LiteralPath $androidSdk) {
   $env:ANDROID_HOME = $androidSdk
@@ -27,6 +32,8 @@ if (Test-Path ".\gradlew.bat") {
   .\gradlew.bat assembleDebug
 } elseif (Test-Path -LiteralPath $gradleBin) {
   & $gradleBin assembleDebug
+} elseif ($versionedGradleBin) {
+  & $versionedGradleBin assembleDebug
 } elseif (Get-Command gradle -ErrorAction SilentlyContinue) {
   gradle assembleDebug
 } else {

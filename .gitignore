@@ -10,6 +10,8 @@ node_modules/
 !.runtime/chatgpt-uia-watcher.ps1
 !.runtime/chatgpt-uia-select.ps1
 !.runtime/chatgpt-uia-send.ps1
+!.runtime/chatgpt-uia-draft-worker.ps1
+!.runtime/chatgpt-uia-new-thread.ps1
 
 android/.gradle/
 android/**/build/

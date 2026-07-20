@@ -2887,6 +2887,15 @@
     let desktopFollowPausedUntil = 0;
     let pendingWebSelectedThreadId = '';
     let pendingWebSelectionUntil = 0;
+    let pendingWebSelectionConfirmedAt = 0;
+    let lastWebSelectionRepairAt = 0;
+    let draftPushTimer = null;
+    let draftPushInFlight = false;
+    let draftPushQueued = false;
+    let draftPendingSince = 0;
+    let applyingDesktopDraft = false;
+    let suppressDesktopDraftUntil = 0;
+    let lastDraftPushText = null;
     let remoteNewThreadLock = null;
     let userThreadSwitchGeneration = 0;
     let appResumeRefreshTimer = null;
@@ -6998,15 +7007,25 @@
       return desktopIsAuthoritative ? (directId || stateId) : (stateId || directId);
     }
 
-    function lockWebSelectedThread(threadId, durationMs = 45000) {
+    function lockWebSelectedThread(threadId, durationMs = 180000) {
       pendingWebSelectedThreadId = String(threadId || '').trim();
       pendingWebSelectionUntil = pendingWebSelectedThreadId ? Date.now() + durationMs : 0;
+      pendingWebSelectionConfirmedAt = 0;
+      lastWebSelectionRepairAt = 0;
     }
 
     function activeWebSelectedThreadLock() {
+      const selectionBusy = Boolean(sendInFlight || activeAssistant || pollTimer);
+      if (pendingWebSelectionConfirmedAt && !selectionBusy && Date.now() - pendingWebSelectionConfirmedAt >= 2500) {
+        pendingWebSelectedThreadId = '';
+        pendingWebSelectionUntil = 0;
+        pendingWebSelectionConfirmedAt = 0;
+        return '';
+      }
       if (!pendingWebSelectedThreadId || Date.now() >= pendingWebSelectionUntil) {
         pendingWebSelectedThreadId = '';
         pendingWebSelectionUntil = 0;
+        pendingWebSelectionConfirmedAt = 0;
         return '';
       }
       return pendingWebSelectedThreadId;
@@ -7015,10 +7034,79 @@
     function confirmWebSelectedThread(threadId) {
       const targetId = activeWebSelectedThreadLock();
       if (!targetId || targetId !== String(threadId || '').trim()) return false;
-      pendingWebSelectedThreadId = '';
-      pendingWebSelectionUntil = 0;
+      if (!pendingWebSelectionConfirmedAt) pendingWebSelectionConfirmedAt = Date.now();
       desktopFollowPausedUntil = Math.max(desktopFollowPausedUntil, Date.now() + 800);
       return true;
+    }
+
+    function applyDesktopComposerDraft(threadId, value) {
+      if (!threadId || threadId !== selectedThreadId || Date.now() < suppressDesktopDraftUntil) return;
+      const next = String(value || '');
+      if (textarea.value === next) return;
+      applyingDesktopDraft = true;
+      textarea.value = next;
+      autosize();
+      applyingDesktopDraft = false;
+    }
+
+    async function pushWebComposerDraft() {
+      if (draftPushInFlight) {
+        draftPushQueued = true;
+        return;
+      }
+      if (applyingDesktopDraft || !selectedThreadId || pendingNewThread || sendInFlight) return;
+      const threadId = selectedThreadId;
+      const text = textarea.value;
+      const selectionStart = textarea.selectionStart;
+      const selectionEnd = textarea.selectionEnd;
+      if (lastDraftPushText === `${threadId}\u0000${text}`) return;
+      draftPushInFlight = true;
+      draftPushQueued = false;
+      draftPendingSince = 0;
+      // The desktop observer can still publish the previous composer value
+      // while this write is being confirmed. Ignore that echo until the
+      // request completes, then resume desktop -> web following quickly.
+      suppressDesktopDraftUntil = Date.now() + 5000;
+      try {
+        const response = await fetchApi('/codex/draft', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', 'x-mobile-typer-token': token },
+          body: JSON.stringify({ threadId, text }),
+          apiTimeoutMs: 30000,
+          routeSwitchQuiet: true,
+        });
+        const data = await response.json().catch(() => ({}));
+        if (!response.ok || !data.ok) throw new Error(data.message || '草稿同步失败');
+        if (threadId === selectedThreadId && textarea.value === text) lastDraftPushText = `${threadId}\u0000${text}`;
+      } catch (error) {
+        console.warn('Codex mini web draft sync skipped:', error);
+      } finally {
+        draftPushInFlight = false;
+        suppressDesktopDraftUntil = Date.now() + 320;
+        if (threadId === selectedThreadId && textarea.value === text && document.visibilityState === 'visible') {
+          try {
+            textarea.focus({ preventScroll: true });
+            textarea.setSelectionRange(selectionStart, selectionEnd);
+          } catch {}
+        }
+        if (draftPushQueued || (selectedThreadId && lastDraftPushText !== `${selectedThreadId}\u0000${textarea.value}`)) {
+          draftPushQueued = false;
+          window.clearTimeout(draftPushTimer);
+          draftPushTimer = window.setTimeout(pushWebComposerDraft, 35);
+        }
+      }
+    }
+
+    function handleComposerDraftInput() {
+      autosize();
+      if (applyingDesktopDraft) return;
+      const now = Date.now();
+      if (!draftPendingSince) draftPendingSince = now;
+      // Send a quick trailing update, but also cap the wait while the user is
+      // continuously typing so the desktop never waits for a long pause.
+      const delayMs = Math.min(140, Math.max(0, 420 - (now - draftPendingSince)));
+      window.clearTimeout(draftPushTimer);
+      draftPushTimer = window.setTimeout(pushWebComposerDraft, delayMs);
     }
 
     async function loadThreads(options = {}) {
@@ -7083,7 +7171,7 @@
           remoteProjectId: item?.remoteProjectId || '',
           projectId: item?.remoteProjectId || '',
         }),
-        apiTimeoutMs: 15000,
+        apiTimeoutMs: 30000,
         ...apiOptions,
       });
       const data = await response.json().catch(() => ({}));
@@ -7860,6 +7948,7 @@
       if (watch.excludeThreadId) params.set('excludeThread', watch.excludeThreadId);
       if (watch.cwd) params.set('cwd', watch.cwd);
       if (watch.expectedUserText) params.set('expectedUserText', watch.expectedUserText);
+      if (watch.clientRequestId) params.set('clientRequestId', watch.clientRequestId);
       if (watch.remoteAlias) params.set('remoteAlias', watch.remoteAlias);
       if (watch.remoteHostId) params.set('remoteHostId', watch.remoteHostId);
       try {
@@ -8100,7 +8189,15 @@
         }
         const webSelectedThreadLock = activeWebSelectedThreadLock();
         if (webSelectedThreadLock) {
-          if (activeThreadId !== webSelectedThreadLock) return;
+          if (activeThreadId !== webSelectedThreadLock) {
+            if (Date.now() - lastWebSelectionRepairAt >= 900) {
+              lastWebSelectionRepairAt = Date.now();
+              openCodexThread(webSelectedThreadLock, { routeSwitchQuiet: true, retryProbeTimeoutMs: 700 }).catch(error => {
+                console.warn('Codex mini web selection repair skipped:', error);
+              });
+            }
+            return;
+          }
           confirmWebSelectedThread(activeThreadId);
           syncedThreadId = activeThreadId;
         }
@@ -8112,6 +8209,9 @@
         if (data.model?.available) {
           if (activeThreadId || selectedThreadId) writeModelOverride(activeThreadId || selectedThreadId, data.model);
           renderModelBadge(data.model);
+        }
+        if (data.desktopUi && Object.prototype.hasOwnProperty.call(data.desktopUi, 'composerText')) {
+          applyDesktopComposerDraft(activeThreadId, data.desktopUi.composerText);
         }
         if (!activeThreadId || activeThreadId === selectedThreadId) return;
         if (!knownThreads.some(item => item.id === activeThreadId)) {
@@ -8616,6 +8716,14 @@
       }
       } finally {
         sendInFlight = false;
+        // Programmatic clearing does not emit an input event.  Push the empty
+        // draft explicitly so the desktop composer clears at the same time as
+        // the web composer after a send.
+        if (!hasTextOverride && selectedThreadId && !pendingNewThread) {
+          draftPendingSince = Date.now();
+          window.clearTimeout(draftPushTimer);
+          draftPushTimer = window.setTimeout(pushWebComposerDraft, 0);
+        }
       }
     }
 
@@ -8673,7 +8781,7 @@
       if (event.target === textarea || event.target === fileInput) return;
       handleClipboardPaste(event);
     });
-    textarea.addEventListener('input', autosize);
+    textarea.addEventListener('input', handleComposerDraftInput);
     textarea.addEventListener('touchstart', prepareTextareaFocus, { passive: false });
     composer.addEventListener('touchstart', prepareComposerFocus, { passive: false });
     textarea.addEventListener('pointerdown', event => {

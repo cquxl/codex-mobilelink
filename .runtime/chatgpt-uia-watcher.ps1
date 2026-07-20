@@ -8,6 +8,9 @@ param(
 $ErrorActionPreference = 'SilentlyContinue'
 Add-Type -AssemblyName UIAutomationClient
 Add-Type -AssemblyName UIAutomationTypes
+$createdMutex = $false
+$watcherMutex = New-Object Threading.Mutex($true, 'Local\CodexMobileLinkUiaWatcher', [ref]$createdMutex)
+if (-not $createdMutex) { exit 0 }
 # This file is launched by Windows PowerShell 5.1, which may decode a UTF-8
 # script without a BOM as the system ANSI code page.  Build the Chinese UI
 # labels from code points so matching remains byte/encoding independent.
@@ -89,12 +92,16 @@ while ($true) {
       # Windows PowerShell can otherwise treat the List itself as one object
       # and silently skip every header candidate.
       $items = @($items.ToArray())
+      $windowRect = Get-RectValue $root
 
       # The selected task title is the text immediately left of the top
       # "任务操作" button.  This relationship is stable across the new
       # ChatGPT/Codex shell even when the sidebar is scrolled or resized.
       $taskActions = @($items |
-        Where-Object { $_.Type -eq 'ControlType.Button' -and $_.Name -eq $taskActionName -and $_.Rect.y -ge 20 -and $_.Rect.y -lt 120 } |
+        Where-Object {
+          $_.Type -eq 'ControlType.Button' -and $_.Name -eq $taskActionName -and
+          $_.Rect.y -ge ($windowRect.y + 40) -and $_.Rect.y -lt ($windowRect.y + 110)
+        } |
         Sort-Object { $_.Rect.y }, { $_.Rect.x })
       $taskAction = $taskActions | Select-Object -First 1
       $title = ''
@@ -131,11 +138,11 @@ while ($true) {
             $_.Type -eq 'ControlType.Text' -and $_.Name -and
             # The title begins around x=275 when the desktop window is
             # partially off-screen; do not require the wider 360px layout.
-            $_.Rect.x -ge 240 -and $_.Rect.x -lt 900 -and
-            $_.Rect.y -ge 56 -and $_.Rect.y -le 82 -and
+            $_.Rect.x -ge ($windowRect.x + 285) -and $_.Rect.x -lt ($windowRect.x + 1000) -and
+            $_.Rect.y -ge ($windowRect.y + 48) -and $_.Rect.y -le ($windowRect.y + 90) -and
             $_.Rect.height -le 32 -and $_.Name.Length -le 100 -and
             $_.Name -notmatch '^(ChatGPT|Codex|ChatGPT 工作|工作)$' -and
-            $_.Name -notmatch '^(已运行命令|正在运行命令|已编辑文件|编辑了文件|上下文已自动压缩|正在思考|正在处理.*)$' -and
+            $_.Name -notmatch '^(已运行命令|正在运行命令|已编辑|已编辑文件|编辑了文件|上下文已自动压缩|正在思考|正在处理.*)$' -and
             $_.Name -notmatch '^(Ran command|Edited|Read|Viewed image|Context compacted|\d{1,2}:\d{2}|\u661f\u671f[\u4e00\u4e8c\u4e09\u56db\u4e94\u516d\u65e5\u5929]\s*\d{1,2}:\d{2})$'
           } |
           Sort-Object { [math]::Abs($_.Rect.y - 61) }, { $_.Rect.x })
@@ -180,14 +187,44 @@ while ($true) {
       # User bubbles are right-aligned; assistant text stays in the left side
       # of the conversation pane.  Keeping only visible text rows also avoids
       # walking or modifying the user's on-disk session history.
-      $windowRect = Get-RectValue $root
       $composerTop = $windowRect.y + $windowRect.height - 105
       $composerCandidates = @($items | Where-Object {
         $_.Type -eq 'ControlType.Group' -and $_.Rect.x -ge ($windowRect.x + 230) -and
         $_.Rect.width -ge 300 -and $_.Rect.height -ge 35 -and $_.Rect.height -le 190 -and
         $_.Rect.y -ge ($windowRect.y + ($windowRect.height * 0.45)) -and $_.Element.Current.IsKeyboardFocusable
       } | Sort-Object { $_.Rect.y } -Descending)
+      $composerDiagnostics = @($items | Where-Object {
+        $_.Type -eq 'ControlType.Group' -and $_.Rect.x -ge ($windowRect.x + 180) -and
+        $_.Rect.width -ge 240 -and $_.Rect.y -ge ($windowRect.y + ($windowRect.height * 0.40))
+      } | Sort-Object { $_.Rect.y } -Descending | Select-Object -First 16 | ForEach-Object {
+        [ordered]@{
+          name = $_.Name.Substring(0, [Math]::Min(160, $_.Name.Length))
+          focusable = [bool]$_.Element.Current.IsKeyboardFocusable
+          x = [int]$_.Rect.x
+          y = [int]$_.Rect.y
+          width = [int]$_.Rect.width
+          height = [int]$_.Rect.height
+        }
+      })
       if ($composerCandidates.Count) { $composerTop = $composerCandidates[0].Rect.y }
+      $composerRect = if ($composerCandidates.Count) {
+        $candidateRect = $composerCandidates[0].Rect
+        [ordered]@{
+          x = [int]$candidateRect.x
+          y = [int]$candidateRect.y
+          width = [int]$candidateRect.width
+          height = [int]$candidateRect.height
+        }
+      } else { $null }
+      $composerText = ''
+      if ($composerCandidates.Count) {
+        try {
+          $composerTextPattern = $null
+          if ($composerCandidates[0].Element.TryGetCurrentPattern([Windows.Automation.TextPattern]::Pattern, [ref]$composerTextPattern)) {
+            $composerText = [string]$composerTextPattern.DocumentRange.GetText(-1)
+          }
+        } catch {}
+      }
       $assistantLaneRight = $windowRect.x + ($windowRect.width * 0.58)
       $visibleAssistantTexts = @($items |
         Where-Object {
@@ -213,6 +250,9 @@ while ($true) {
         titleSource = $titleSource
         pinnedTitles = @($pinnedTitles)
         visibleAssistantTexts = @($visibleAssistantTexts)
+        composerRect = $composerRect
+        composerText = $composerText
+        composerDiagnostics = @($composerDiagnostics)
         desktopRunning = $desktopRunning
         updatedAt = $now
       })
