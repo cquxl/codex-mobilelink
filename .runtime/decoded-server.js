@@ -313,6 +313,16 @@ function scoreChatGptTaskTitleMatch(wantedValue, candidateValue) {
   return 0;
 }
 
+function chatGptVisibleTitleMatchesTarget(wantedValue, candidateValue) {
+  if (scoreChatGptTaskTitleMatch(wantedValue, candidateValue) >= 90) return true;
+  const wanted = normalizeChatGptTaskTitle(wantedValue).replace(/(?:\.{3}|…)+$/u, '').trim();
+  const candidate = normalizeChatGptTaskTitle(candidateValue).replace(/(?:\.{3}|…)+$/u, '').trim();
+  if (!wanted || !candidate) return false;
+  const shorter = wanted.length <= candidate.length ? wanted : candidate;
+  const longer = wanted.length <= candidate.length ? candidate : wanted;
+  return shorter.length >= 8 && longer.startsWith(shorter);
+}
+
 function pickBestChatGptThreadMatch(wantedTitle, threads = [], desktopUi = null) {
   const wanted = normalizeChatGptTaskTitle(wantedTitle);
   if (!wanted) return null;
@@ -374,7 +384,7 @@ function resolveChatGptUiaActiveThread() {
     : '';
   const recentActivationTitle = recentActivationId ? resolveChatGptThreadTitle(recentActivationId) : '';
   const visibleStillMatchesRecentActivation = Boolean(recentActivationTitle && desktopUi.currentTitle
-    && scoreChatGptTaskTitleMatch(recentActivationTitle, desktopUi.currentTitle) >= 90);
+    && chatGptVisibleTitleMatchesTarget(recentActivationTitle, desktopUi.currentTitle));
   // The desktop route log can lag behind an official deep-link switch. Keep
   // the freshly selected session while the visible header still matches it;
   // a genuine manual desktop switch changes that header and releases the log.
@@ -2601,7 +2611,10 @@ function resolveFailureTextForTurn(threadId, options = {}) {
 }
 
 function cleanUserHistoryText(value) {
-  const text = normalizeHistoryText(value);
+  const text = normalizeHistoryText(value).replace(
+    /(?:\\n|\r?\n)*<image\s+name=\[Image\s+#\d+\]\s+path="[^"]*"\s*>(?:\\n|\r?\n)*<\/image>(?:\\n|\r?\n)*/gi,
+    ''
+  ).trim();
   const marker = '## My request for Codex:';
   const index = text.indexOf(marker);
   if (index >= 0) return normalizeHistoryText(text.slice(index + marker.length));
@@ -12279,14 +12292,19 @@ async function activateChatGptThreadWithUia(threadId = '', cdpError = null) {
     // successful selection until the Codex window has actually hydrated the
     // requested task; otherwise a draft can be written into the previous task.
     const baselineTitle = String(current?.currentTitle || '').trim();
-    const deadline = Date.now() + 12000;
+    const deadline = Date.now() + 15000;
     while (Date.now() < deadline) {
       await delay(300);
+      if (readCodexDesktopActiveThreadId() === threadId) {
+        logChatGptUiaWatcher('activate-confirmed-id', `${threadId}`);
+        lastChatGptUiaActivation = { threadId, at: Date.now() };
+        return;
+      }
       const observed = readChatGptUiaSnapshot(2500);
       const observedTitle = String(observed?.currentTitle || '').trim();
       if (!observedTitle) continue;
       const titleChanged = !baselineTitle || normalizeChatGptTaskTitle(observedTitle) !== normalizeChatGptTaskTitle(baselineTitle);
-      const titleLooksLikeTarget = title && scoreChatGptTaskTitleMatch(title, observedTitle) >= 90;
+      const titleLooksLikeTarget = title && chatGptVisibleTitleMatchesTarget(title, observedTitle);
       // The official deep link is the identity source. The UI watcher only
       // confirms that the visible desktop header settled; Codex may append a
       // numeric suffix to duplicate display titles.
@@ -12444,7 +12462,7 @@ async function setChatGptDraftWithUia({ threadId = '', text = '', attachments = 
   const currentSnapshot = readChatGptUiaSnapshot(15000);
   const resolvedTitle = resolveChatGptThreadTitle(threadId);
   const currentLooksLikeTarget = Boolean(resolvedTitle && currentSnapshot?.currentTitle
-    && scoreChatGptTaskTitleMatch(resolvedTitle, currentSnapshot.currentTitle) >= 90);
+    && chatGptVisibleTitleMatchesTarget(resolvedTitle, currentSnapshot.currentTitle));
   if (!cachedSessionIsTarget && currentLooksLikeTarget) {
     // A session-ID deep link may already have landed while the watcher was
     // being restarted. The desktop title can carry a numeric duplicate

@@ -2908,6 +2908,8 @@
     };
     let composerClearGuardThreadId = '';
     let composerClearGuardUntil = 0;
+    let composerClearGuardStartedAt = 0;
+    let composerClearBlockedLogicalKey = '';
     let remoteNewThreadLock = null;
     let userThreadSwitchGeneration = 0;
     let appResumeRefreshTimer = null;
@@ -7085,6 +7087,26 @@
       return `${threadId}\u0000${String(text || '')}\u0000${attachmentKey}`;
     }
 
+    function stripSystemImageReferenceMarkup(value = '') {
+      const original = String(value || '');
+      const cleaned = original.replace(
+        /(?:\\n|\r?\n)*<image\s+name=\[Image\s+#\d+\]\s+path="[^"]*"\s*>(?:\\n|\r?\n)*<\/image>(?:\\n|\r?\n)*/gi,
+        ''
+      );
+      return cleaned === original ? original : cleaned.trim();
+    }
+
+    function composerDraftLogicalKey(threadId, text, attachments = []) {
+      return `${String(threadId || '')}\u0000${stripSystemImageReferenceMarkup(text)}\u0000${Array.isArray(attachments) ? attachments.length : 0}`;
+    }
+
+    function clearComposerClearGuard() {
+      composerClearGuardThreadId = '';
+      composerClearGuardUntil = 0;
+      composerClearGuardStartedAt = 0;
+      composerClearBlockedLogicalKey = '';
+    }
+
     function ensureComposerLocalState(threadId = selectedThreadId) {
       const normalizedThreadId = String(threadId || '').trim();
       if (composerLocalState.threadId !== normalizedThreadId) {
@@ -7106,7 +7128,13 @@
       state.lastEditAt = Date.now();
       if (options.clearAfterSend) {
         composerClearGuardThreadId = state.threadId;
-        composerClearGuardUntil = Date.now() + 12000;
+        composerClearGuardStartedAt = Date.now();
+        composerClearGuardUntil = Date.now() + 120000;
+        composerClearBlockedLogicalKey = composerDraftLogicalKey(
+          state.threadId,
+          options.blockedText || '',
+          options.blockedAttachments || []
+        );
       }
       suppressDesktopDraftUntil = Math.max(suppressDesktopDraftUntil, Date.now() + 1600);
       return state.revision;
@@ -7126,7 +7154,7 @@
     function applyDesktopComposerDraft(threadId, value, attachments) {
       const now = Date.now();
       if (!threadId || threadId !== selectedThreadId || sendInFlight || now < suppressDesktopDraftUntil) return;
-      const next = String(value || '');
+      const next = stripSystemImageReferenceMarkup(value);
       const hasAttachmentSnapshot = Array.isArray(attachments);
       const desktopItems = hasAttachmentSnapshot ? normalizeDesktopComposerAttachments(attachments) : pendingAttachments;
       const incomingEchoKey = composerDraftEchoKey(threadId, next, desktopItems);
@@ -7144,13 +7172,16 @@
       if (composerClearGuardThreadId === threadId) {
         const desktopIsEmpty = !next && (!hasAttachmentSnapshot || desktopItems.length === 0);
         if (desktopIsEmpty) {
-          composerClearGuardThreadId = '';
-          composerClearGuardUntil = 0;
-        } else if (now < composerClearGuardUntil) {
+          clearComposerClearGuard();
+        } else if (
+          now < composerClearGuardUntil
+          && composerDraftLogicalKey(threadId, next, desktopItems) === composerClearBlockedLogicalKey
+        ) {
+          return;
+        } else if (now - composerClearGuardStartedAt < 2500) {
           return;
         } else {
-          composerClearGuardThreadId = '';
-          composerClearGuardUntil = 0;
+          clearComposerClearGuard();
         }
       }
 
@@ -8735,10 +8766,16 @@
 
     async function sendText(options = {}) {
       const hasTextOverride = typeof options.text === 'string';
-      const text = hasTextOverride ? options.text : textarea.value;
+      const rawText = hasTextOverride ? options.text : textarea.value;
+      const text = stripSystemImageReferenceMarkup(rawText);
       const attachmentsToSend = hasTextOverride ? [] : [...pendingAttachments];
       let clearedComposerThreadId = '';
       if (!text.trim() && !attachmentsToSend.length) return;
+      if (!hasTextOverride && textarea.value !== text) {
+        textarea.value = text;
+        markComposerLocalMutation(selectedThreadId);
+        autosize();
+      }
       if (sendInFlight) {
         setNotice('这条消息正在发送，请不要重复点击', 'ok');
         return;
@@ -8805,7 +8842,11 @@
       updateComposerAction();
       if (!hasTextOverride) {
         clearedComposerThreadId = selectedThreadId;
-        markComposerLocalMutation(selectedThreadId, { clearAfterSend: true });
+        markComposerLocalMutation(selectedThreadId, {
+          clearAfterSend: true,
+          blockedText: text,
+          blockedAttachments: attachmentsToSend,
+        });
         lastDraftPushText = null;
         textarea.value = '';
         pendingAttachments = [];
@@ -8904,7 +8945,7 @@
         if (!hasTextOverride && clearedComposerThreadId && selectedThreadId === clearedComposerThreadId && !pendingNewThread) {
           if (!textarea.value && !pendingAttachments.length) {
             composerClearGuardThreadId = clearedComposerThreadId;
-            composerClearGuardUntil = Date.now() + 12000;
+            composerClearGuardUntil = Math.max(composerClearGuardUntil, Date.now() + 120000);
           }
           draftPendingSince = Date.now();
           window.clearTimeout(draftPushTimer);

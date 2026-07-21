@@ -18,11 +18,11 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/cquxl/codex-mobilelink/releases/tag/v1.1.67"><strong>查看 v1.1.67</strong></a>
+  <a href="https://github.com/cquxl/codex-mobilelink/releases/tag/v1.1.68"><strong>查看 v1.1.68</strong></a>
   ·
-  <a href="https://github.com/cquxl/codex-mobilelink/releases/download/v1.1.67/CodexMobileLink-v1.1.67-debug.apk"><strong>下载通用 APK</strong></a>
+  <a href="https://github.com/cquxl/codex-mobilelink/releases/download/v1.1.68/CodexMobileLink-v1.1.68-debug.apk"><strong>下载通用 APK</strong></a>
   ·
-  <a href="https://github.com/cquxl/codex-mobilelink/releases/download/v1.1.67/CodexMobileLink-Personal-v1.1.67-debug.apk"><strong>下载个人版 APK</strong></a>
+  <a href="https://github.com/cquxl/codex-mobilelink/releases/download/v1.1.68/CodexMobileLink-Personal-v1.1.68-debug.apk"><strong>下载个人版 APK</strong></a>
 </p>
 
 > [!IMPORTANT]
@@ -121,8 +121,8 @@ Android 工程位于 [`android/`](android/README.md)，本质上是一个轻量�
 
 | 版本 | 适用场景 | 下载 |
 | --- | --- | --- |
-| 通用版 v1.1.67 | 第一次部署，打开后填写自己的电脑地址和令牌 | [CodexMobileLink-v1.1.67-debug.apk](https://github.com/cquxl/codex-mobilelink/releases/download/v1.1.67/CodexMobileLink-v1.1.67-debug.apk) |
-| 个人版 v1.1.67 | 已预设笔记本与实验室台式机入口，仍需用户输入令牌 | [CodexMobileLink-Personal-v1.1.67-debug.apk](https://github.com/cquxl/codex-mobilelink/releases/download/v1.1.67/CodexMobileLink-Personal-v1.1.67-debug.apk) |
+| 通用版 v1.1.68 | 第一次部署，打开后填写自己的电脑地址和令牌 | [CodexMobileLink-v1.1.68-debug.apk](https://github.com/cquxl/codex-mobilelink/releases/download/v1.1.68/CodexMobileLink-v1.1.68-debug.apk) |
+| 个人版 v1.1.68 | 已预设笔记本与实验室台式机入口，仍需用户输入令牌 | [CodexMobileLink-Personal-v1.1.68-debug.apk](https://github.com/cquxl/codex-mobilelink/releases/download/v1.1.68/CodexMobileLink-Personal-v1.1.68-debug.apk) |
 
 > 两个 APK 都不应内置任何访问令牌。个人版只预设设备入口，适合维护者自己的多设备环境。
 
@@ -192,7 +192,7 @@ npm run check
 ```
 
 <details>
-<summary>v1.1.67 已覆盖的联调场景</summary>
+<summary>v1.1.68 已覆盖的联调场景</summary>
 
 - 网页/手机与桌面端双向切换，并按不可变 session ID 区分同名任务；
 - Unicode 草稿双向镜像及显式清空；
@@ -202,9 +202,12 @@ npm run check
 - 桌面任务忙碌时排队发送，不产生 CLI 兜底重复；
 - 同一个请求重复回放时，服务端不会第二次提交；
 - 文本、附件路径、图片预览和历史记录去重；
+- 手机选择附件会立即建立移动端草稿所有权，附件引用不会被序列化为正文；
+- 带附件发送后，文字和缩略图均会清空，桌面旧快照不会把已发送附件恢复到输入框；
+- 长标题被桌面截断时仍以不可变 session ID 确认目标，并在原任务收到对应回复；
 - 服务重启后仍可读取本地历史；
 - 同一个 session ID 存在于多套 Codex 配置目录时，始终读取最新写入的会话副本；
-- Android 包名 `top.xionglang.codexassistant`、versionCode 67、APK Signature Scheme v2；
+- Android 包名 `top.xionglang.codexassistant`、versionCode 68、APK Signature Scheme v2；
 - 通用 APK 资源扫描不含个人域名或访问令牌。
 
 </details>

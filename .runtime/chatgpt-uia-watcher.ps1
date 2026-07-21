@@ -342,7 +342,14 @@ while ($true) {
           }
         } catch {}
       }
-      $composerText = ([string]$composerText).Trim()
+      # Codex exposes attachment references through TextPattern as literal
+      # <image ...> markup. Attachments are synchronized separately, so never
+      # publish that implementation detail as composer text.
+      $composerText = [regex]::Replace(
+        [string]$composerText,
+        '(?is)(?:\\n|\r?\n)*<image\s+name=\[Image\s+#\d+\]\s+path="[^"]*"\s*>(?:\\n|\r?\n)*</image>(?:\\n|\r?\n)*',
+        ''
+      ).Trim()
       # Keep this newer Chinese placeholder ASCII-safe for Windows PowerShell
       # 5, which can decode UTF-8-without-BOM source using the system codepage.
       $casualInputPlaceholder = -join @([char]0x968F, [char]0x5FC3, [char]0x8F93, [char]0x5165)
