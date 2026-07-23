@@ -3781,7 +3781,18 @@ async function listRemoteHostThreads(host = {}, options = {}) {
     if (ttl && age <= ttl) return cached.threads;
   }
   const script = `python3 - <<'PY'
-import glob, json, os, re
+import glob, json, os, re, sqlite3
+titles = {}
+database = os.path.expanduser("~/.codex/state_5.sqlite")
+if os.path.isfile(database):
+    try:
+        connection = sqlite3.connect("file:" + database + "?mode=ro", uri=True)
+        for thread_id, title in connection.execute("select id, title from threads where archived = 0"):
+            if thread_id and title:
+                titles[str(thread_id)] = str(title).strip()
+        connection.close()
+    except Exception:
+        titles = {}
 rows = []
 for f in glob.glob(os.path.expanduser("~/.codex/sessions/**/*.jsonl"), recursive=True):
     try:
@@ -3814,10 +3825,11 @@ for mtime, f in rows[:${Math.max(1, Math.min(80, Number(options.limit) || 40))}]
                     break
     except Exception:
         pass
+    indexed_title = titles.get(tid, "")
     out.append({
         "id": tid,
-        "name": first_user[:80] or meta.get("title") or "未命名线程",
-        "nameSource": "first_user_message" if first_user else "remote_session",
+        "name": indexed_title or first_user[:80] or meta.get("title") or "未命名线程",
+        "nameSource": "remote_index" if indexed_title else ("first_user_message" if first_user else "remote_session"),
         "cwd": meta.get("cwd") or "",
         "timestamp": meta.get("timestamp") or "",
         "updatedAt": meta.get("timestamp") or "",
@@ -3825,7 +3837,9 @@ for mtime, f in rows[:${Math.max(1, Math.min(80, Number(options.limit) || 40))}]
         "remoteSessionFile": f,
         "latestSnippet": first_user[:160],
     })
-print(json.dumps(out, ensure_ascii=False))
+# Windows OpenSSH can decode UTF-8 command output with a legacy code page.
+# Keep the transport ASCII-only; JSON.parse restores the original Unicode.
+print(json.dumps(out, ensure_ascii=True))
 PY`;
   const result = await runRemoteSshOutput(remoteAlias, script);
   if (!result.ok) {
@@ -6367,7 +6381,7 @@ async function handleSelectThread(req, res) {
   rememberRemoteThreadMetaFromPayload(payload, threadId);
 
   try {
-    await activateCodexThread(threadId);
+    await activateCodexThread(threadId, { allowTitleFallback: isRemoteThread });
     if (IS_WINDOWS && (lastChatGptUiaActivation.threadId !== threadId
       || Date.now() - Number(lastChatGptUiaActivation.at || 0) > 30000)) {
       const error = new Error(`Desktop session ${threadId} was not confirmed`);
@@ -12232,7 +12246,7 @@ async function activateCodexThread(threadId = '', options = {}) {
   if (!isCodexThreadId(threadId)) return;
   if (options.allowCached && hasFreshCodexThreadActivation(threadId)) return;
   if (IS_WINDOWS && fs.existsSync(CHATGPT_UIA_SELECT_SCRIPT)) {
-    await activateChatGptThreadWithUia(threadId);
+    await activateChatGptThreadWithUia(threadId, null, options);
     return;
   }
   try {
@@ -12240,13 +12254,15 @@ async function activateCodexThread(threadId = '', options = {}) {
     return;
   } catch (cdpError) {
     if (!IS_WINDOWS) throw cdpError;
-    await activateChatGptThreadWithUia(threadId, cdpError);
+    await activateChatGptThreadWithUia(threadId, cdpError, options);
   }
 }
 
 function resolveChatGptThreadTitle(threadId = '') {
   const cached = (chatGptUiaThreadLookup.threads || []).find(item => item?.id === threadId);
   if (cached) return String(cached.name || cached.title || '').trim();
+  const remoteMeta = remoteThreadMetaCache.get(threadId);
+  if (remoteMeta) return String(remoteMeta.name || '').trim();
   try {
     const thread = listCodexThreads(1200, { includeSubagents: true, includeAllSessions: true })
       .find(item => item?.id === threadId);
@@ -12256,13 +12272,18 @@ function resolveChatGptThreadTitle(threadId = '') {
   }
 }
 
-async function activateChatGptThreadWithUia(threadId = '', cdpError = null) {
+async function activateChatGptThreadWithUia(threadId = '', cdpError = null, options = {}) {
   logChatGptUiaWatcher('activate-uia', `${threadId}`);
   if (!fs.existsSync(CHATGPT_UIA_SELECT_SCRIPT)) throw cdpError || new Error('ChatGPT UIA selector is unavailable');
   const current = readChatGptUiaSnapshot(12000);
   const cachedThread = (chatGptUiaThreadLookup.threads || []).find(item => item?.id === threadId);
   const cachedTitle = String(cachedThread?.name || cachedThread?.title || '').trim();
   const wantedScore = scoreChatGptTaskTitleMatch(cachedTitle, current?.currentTitle);
+  if (readCodexDesktopActiveThreadId() === threadId) {
+    logChatGptUiaWatcher('activate-already-confirmed-id', `${threadId}`);
+    lastChatGptUiaActivation = { threadId, at: Date.now() };
+    return;
+  }
   // Similar task titles are common (for example “手机codex部署” and
   // “手机codex部署1”).  Substring/fuzzy scores are useful for locating a
   // row, but they are not proof that the desktop is already on this thread.
@@ -12280,7 +12301,7 @@ async function activateChatGptThreadWithUia(threadId = '', cdpError = null) {
     : 'explorer.exe';
   const deepLink = `codex://threads/${threadId}`;
   const title = cachedTitle || resolveChatGptThreadTitle(threadId);
-  try {
+  if (options.allowTitleFallback !== true) try {
     const navigation = spawn(explorer, [deepLink], {
       windowsHide: true,
       detached: true,
@@ -12308,7 +12329,7 @@ async function activateChatGptThreadWithUia(threadId = '', cdpError = null) {
       // The official deep link is the identity source. The UI watcher only
       // confirms that the visible desktop header settled; Codex may append a
       // numeric suffix to duplicate display titles.
-      if (titleChanged || titleLooksLikeTarget) {
+      if (options.allowTitleFallback !== true && (titleChanged || titleLooksLikeTarget)) {
         logChatGptUiaWatcher('activate-confirmed', `${threadId};observed=${observedTitle};baseline=${baselineTitle}`);
         lastChatGptUiaActivation = { threadId, at: Date.now() };
         return;
@@ -12316,10 +12337,46 @@ async function activateChatGptThreadWithUia(threadId = '', cdpError = null) {
     }
   } catch {}
   if (!title) throw cdpError || new Error(`Cannot resolve ChatGPT task title for ${threadId}`);
-  // Do not fall back to a title-only sidebar click after an accepted
-  // session-ID deep link. Duplicate display titles are common, and choosing
-  // the first matching row can silently redirect drafts/messages to a
-  // different session. A caller must receive a hard confirmation failure.
+  if (options.allowTitleFallback === true && title) {
+    const powershell = process.env.SystemRoot
+      ? path.join(process.env.SystemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
+      : 'powershell.exe';
+    const payloadFile = path.join(path.dirname(CHATGPT_UIA_STATE_FILE), `uia-select-${process.pid}-${crypto.randomBytes(6).toString('hex')}.json`);
+    fs.writeFileSync(payloadFile, JSON.stringify({
+      title,
+      windowHandle: Number(current?.windowHandle) || 0,
+    }), 'utf8');
+    const args = [
+      '-NoProfile', '-STA', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden',
+      '-File', CHATGPT_UIA_SELECT_SCRIPT,
+      '-PayloadFile', payloadFile,
+    ];
+    let selected;
+    try {
+      logChatGptUiaWatcher('activate-title-fallback', `${threadId};title=${title}`);
+      selected = await runCommandOutput(powershell, args, 14000);
+    } finally {
+      try { fs.unlinkSync(payloadFile); } catch {}
+    }
+    if (selected?.ok) {
+      const confirmDeadline = Date.now() + 12000;
+      while (Date.now() < confirmDeadline) {
+        await delay(250);
+        const confirmedThreadId = readCodexDesktopActiveThreadId();
+        if (confirmedThreadId === threadId) {
+          logChatGptUiaWatcher('activate-title-confirmed-id', `${threadId};title=${title}`);
+          lastChatGptUiaActivation = { threadId, at: Date.now() };
+          await delay(500);
+          return;
+        }
+      }
+      logChatGptUiaWatcher('activate-title-wrong-id', `${threadId};actual=${readCodexDesktopActiveThreadId() || ''};title=${title}`);
+    } else {
+      logChatGptUiaWatcher('activate-title-failed', `${threadId};${selected?.stderr || selected?.stdout || ''}`);
+    }
+  }
+  // Never trust a title click alone. Duplicate display titles are common, so
+  // the Desktop log must confirm the complete immutable session id.
   const sessionError = new Error(`Desktop did not confirm session ${threadId} after deep-link navigation`);
   sessionError.code = 'CHATGPT_UIA_SESSION_NOT_CONFIRMED';
   logChatGptUiaWatcher('activate-not-confirmed', `${threadId};title=${title}`);
@@ -12376,7 +12433,11 @@ async function sendChatGptMessageWithUiaWithoutWatcher({ threadId = '', titleOve
     error.code = 'CHATGPT_UIA_SEND_TITLE_MISSING';
     throw error;
   }
-  if (!skipActivation) await activateChatGptThreadWithUia(threadId);
+  if (!skipActivation) {
+    await activateChatGptThreadWithUia(threadId, null, {
+      allowTitleFallback: remoteThreadMetaCache.has(threadId),
+    });
+  }
   // The send script captures its own baseline from the exact target window.
   // Avoid a second full UIA scan here; it races the dynamic Electron tree.
   const baselineAssistantTexts = [];
@@ -12424,7 +12485,10 @@ async function sendChatGptMessageWithUiaWithoutWatcher({ threadId = '', titleOve
 async function sendChatGptMessageWithUia(options = {}) {
   // Select by session id while the observer is still running, then let it
   // publish the target task's composer/draft before pausing UIA for typing.
-  await activateChatGptThreadWithUia(options.threadId || '');
+  const targetThreadId = options.threadId || '';
+  await activateChatGptThreadWithUia(targetThreadId, null, {
+    allowTitleFallback: remoteThreadMetaCache.has(targetThreadId),
+  });
   await delay(650);
   const watcherPaused = pauseChatGptUiaWatcher();
   if (watcherPaused) await delay(500);
@@ -12457,23 +12521,30 @@ async function setChatGptDraftWithUia({ threadId = '', text = '', attachments = 
     throw error;
   }
   startChatGptUiaDraftWorker();
-  const cachedSessionIsTarget = lastChatGptUiaActivation.threadId === threadId
+  let cachedSessionIsTarget = lastChatGptUiaActivation.threadId === threadId
     && Date.now() - Number(lastChatGptUiaActivation.at || 0) < 30 * 60 * 1000;
+  const desktopSessionIsTarget = readCodexDesktopActiveThreadId() === threadId;
+  if (desktopSessionIsTarget && !cachedSessionIsTarget) {
+    lastChatGptUiaActivation = { threadId, at: Date.now() };
+    cachedSessionIsTarget = true;
+  }
   const currentSnapshot = readChatGptUiaSnapshot(15000);
   const resolvedTitle = resolveChatGptThreadTitle(threadId);
   const currentLooksLikeTarget = Boolean(resolvedTitle && currentSnapshot?.currentTitle
     && chatGptVisibleTitleMatchesTarget(resolvedTitle, currentSnapshot.currentTitle));
-  if (!cachedSessionIsTarget && currentLooksLikeTarget) {
+  if (!remoteThreadMetaCache.has(threadId) && !cachedSessionIsTarget && currentLooksLikeTarget) {
     // A session-ID deep link may already have landed while the watcher was
     // being restarted. The desktop title can carry a numeric duplicate
     // suffix, so accept the stable visible target and bind the in-memory
     // session identity before writing the draft.
     lastChatGptUiaActivation = { threadId, at: Date.now() };
   }
-  if (!cachedSessionIsTarget && !currentLooksLikeTarget) {
+  if (!cachedSessionIsTarget && (remoteThreadMetaCache.has(threadId) || !currentLooksLikeTarget)) {
     // The deep link contains the immutable session id. Never select a draft
     // target by title: two tasks are allowed to have the same display name.
-    await activateChatGptThreadWithUia(threadId);
+    await activateChatGptThreadWithUia(threadId, null, {
+      allowTitleFallback: remoteThreadMetaCache.has(threadId),
+    });
     await delay(350);
   }
   const activationOwnsTarget = lastChatGptUiaActivation.threadId === threadId
